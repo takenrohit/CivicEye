@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import random
 import secrets
 from datetime import timedelta
@@ -222,6 +223,57 @@ def register(app):
         db.session.commit()
         click.echo(f"Removed {len(demo_complaints)} demo complaints; deleted {deleted} demo users, "
                    f"deactivated {kept} that appear in the audit log (re-enabled by seed-demo).")
+
+    @app.cli.command("build-graph")
+    @click.option("--lat", default=12.9081, help="Centre latitude (default: DSCE)")
+    @click.option("--lon", default=77.5665, help="Centre longitude (default: DSCE)")
+    @click.option("--dist", default=1500, type=int, help="Radius in metres (default: 1500)")
+    @click.option("--demo", is_flag=True, help="Flag all segments/reports as demo data")
+    def build_graph(lat, lon, dist, demo):
+        """Download OSM road network, save GraphML, and populate road_segments."""
+        from scripts.build_graph import build_graph as _build_graph
+        _build_graph(lat=float(lat), lon=float(lon), dist=int(dist), demo=demo)
+
+    @app.cli.command("expire-reports")
+    def expire_reports():
+        """Mark expired road reports as 'expired' (computed on read, but tidies stored status)."""
+        from ..services.report_lifecycle import apply_expiry_on_read
+        n = apply_expiry_on_read()
+        click.echo(f"Marked {n} report(s) as expired.")
+
+    @app.cli.command("eval-routes")
+    @click.option("--trips", default="scripts/test_trips_sample.csv", help="CSV of test trips")
+    @click.option("--out", default="route_eval_results.csv", help="Output CSV path")
+    @click.option("--k", default=3, type=int, help="Number of route alternatives")
+    def eval_routes(trips, out, k):
+        """Evaluate routing: estimated vs measured trip times (Phase 5)."""
+        from scripts.eval_routes import evaluate_trips, write_csv, mae_mape
+        app_ctx = app.app_context()
+        app_ctx.push()
+        try:
+            from civiceye.services.routing.graph import road_graph
+            if not road_graph.loaded:
+                graph_path = os.path.join(app.instance_path, "graph", "study_area.graphml")
+                if os.path.exists(graph_path):
+                    from civiceye.services.routing.graph import load_road_graph
+                    load_road_graph(graph_path)
+
+            import csv
+            trip_list = []
+            with open(trips, newline="", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    trip_list.append(row)
+
+            results = evaluate_trips(trip_list, k=k)
+            write_csv(results, out)
+            mae, mape = mae_mape(results)
+            found = sum(1 for r in results if r["route_found"])
+            click.echo(f"Evaluated {len(results)} trips: {found} routes found")
+            if mae is not None:
+                click.echo(f"MAE: {mae:.1f} s  MAPE: {mape:.1f}%")
+            click.echo(f"Results written to {out}")
+        finally:
+            app_ctx.pop()
 
 
 def _demo_image(upload_dir, cat, n) -> str:

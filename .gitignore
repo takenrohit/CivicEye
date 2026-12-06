@@ -11,3 +11,4 @@ weights/
 *.pt
 *.pth
 *.onnx
+cache/

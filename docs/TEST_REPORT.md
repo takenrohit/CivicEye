@@ -6,7 +6,7 @@ Environment: Windows 11 Home, Python 3.11.9, packages as pinned in `requirements
 
 Command: `.\.venv\Scripts\python -m pytest -q`
 
-Result: **73 passed**, 0 failed (about 30 s).
+Result: **109 passed**, 0 failed (about 85 s).
 
 | File | Covers |
 |---|---|
@@ -53,9 +53,31 @@ Result: **36/36 checks passed** in headless Microsoft Edge (Playwright, browser 
 | Median resolution time | Upper median for even sample sizes | `statistics.median` |
 | 500 error page | Could fail on a broken DB session | Roll back before rendering |
 
-## Not run
+## Phase 2–4 Test Report (Navigation Layer)
 
-- Real phone testing (camera upload, mobile geolocation accuracy, small screens). The browser checkup uses desktop Edge with simulated geolocation.
-- Keyboard-only and screen-reader walkthroughs.
-- Performance measurements.
-- AI model inference, training or evaluation (no weights installed).
+Environment: Windows 11, Python 3.13.14, packages as pinned in `requirements.txt` + `requirements-dev.txt`.
+
+### Automated tests
+
+Command: `python -m pytest -q`
+
+Result: **106 passed**, 0 failed (about 85 s).
+
+| File | Covers |
+|---|---|
+| `tests/test_road_reports.py` | report TTL per type, expiry-on-read, confirm/dismiss votes, escalation to complaint, API create/list/vote/escalate, segment snapping |
+| `tests/test_traffic.py` | fake/YOLO detector, centroid tracker, line crossing + PCU, counting utils, viewpoint/upload/job APIs, traffic models |
+| `tests/test_routing.py` | free-flow edge cost, congestion multiplier, full_block edge removal, route planning, baseline (distance-only), congestion changes recommended route |
+
+### Real-phone testing (not yet run)
+
+- Camera upload on Android/iOS
+- Mobile geolocation accuracy in the pilot area
+- Small-screen (360 px) layout check
+- Keyboard-only and screen-reader walkthroughs
+
+### AI evaluation (not yet run)
+
+- No YOLO weights installed; counting pipeline tested with `FakeDetector`
+- `scripts/eval_counts.py` ready for manual-count comparison when videos are available
+

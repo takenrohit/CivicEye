@@ -97,3 +97,20 @@ def test_public_pages(client):
         r = client.get(url)
         assert r.status_code == 200
         assert b"Not an emergency service" in r.data or b"not an emergency service" in r.data
+
+
+def test_csp_header_present(client):
+    r = client.get("/")
+    csp = r.headers.get("Content-Security-Policy")
+    assert csp is not None
+    assert "default-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "tile.openstreetmap.org" in csp
+
+
+def test_security_headers_present(client):
+    r = client.get("/")
+    assert r.headers["X-Content-Type-Options"] == "nosniff"
+    assert r.headers["X-Frame-Options"] == "DENY"
+    assert r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+    assert "geolocation=(self)" in r.headers["Permissions-Policy"]

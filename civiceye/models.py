@@ -245,3 +245,268 @@ class AuditEvent(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow, index=True)
 
     actor = db.relationship("User")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Road network + road-condition reports
+# ---------------------------------------------------------------------------
+
+REPORT_TYPES = ("heavy_traffic", "blocked_lane", "full_block", "waterlogging", "pothole", "road_work")
+
+# Default TTL per report type (minutes) and reconfirm extension (minutes)
+REPORT_TTL_MIN = {
+    "heavy_traffic": 45,
+    "blocked_lane": 180,
+    "full_block": 120,
+    "waterlogging": 360,
+    "road_work": 10080,      # 7 days
+    "pothole": 43200,        # 30 days
+}
+REPORT_EXTEND_MIN = {
+    "heavy_traffic": 30,
+    "blocked_lane": 120,
+    "full_block": 60,
+    "waterlogging": 180,
+    "road_work": 10080,
+    "pothole": 43200,
+}
+
+# Penalty seconds added to edge cost per active report type
+REPORT_PENALTY_SECONDS = {
+    "heavy_traffic": 45,
+    "blocked_lane": 90,
+    "waterlogging": 120,
+    "road_work": 60,
+    "pothole": 15,
+    "full_block": None,  # edge removed (infinite cost) instead of penalty
+}
+
+# Confirmations needed for a full_block to remove an edge
+FULL_BLOCK_CONFIRMATIONS = 2
+
+
+class RoadSegment(db.Model):
+    """A road segment from OSMnx, simplified to a single drivable edge."""
+    __tablename__ = "road_segments"
+    id = db.Column(db.Integer, primary_key=True)
+    osm_way_id = db.Column(db.BigInteger, index=True)
+    u_node = db.Column(db.BigInteger, nullable=False)   # OSM start node
+    v_node = db.Column(db.BigInteger, nullable=False)   # OSM end node
+    name = db.Column(db.String(120))
+    highway = db.Column(db.String(40))                  # residential, tertiary, secondary, ...
+    length_m = db.Column(db.Float, nullable=False)
+    free_flow_kmph = db.Column(db.Float, nullable=False)
+    geometry_geojson = db.Column(db.Text)               # LineString GeoJSON
+    oneway = db.Column(db.Boolean, nullable=False, default=False)
+    is_demo = db.Column(db.Boolean, nullable=False, default=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+
+    reports = db.relationship("RoadReport", back_populates="segment", cascade="all, delete-orphan")
+    observations = db.relationship("TrafficObservation", back_populates="segment", cascade="all, delete-orphan")
+
+
+class RoadReport(db.Model):
+    """A citizen-submitted road-condition report (instant, expires per type)."""
+    __tablename__ = "road_reports"
+    id = db.Column(db.Integer, primary_key=True)
+    public_id = db.Column(db.String(20), unique=True, nullable=False, index=True, default=new_public_id)
+    reporter_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    segment_id = db.Column(db.Integer, db.ForeignKey("road_segments.id"), nullable=True, index=True)
+    type = db.Column(db.String(20), nullable=False, index=True)  # one of REPORT_TYPES
+    latitude = db.Column(db.Float, nullable=False)
+    longitude = db.Column(db.Float, nullable=False)
+    description = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    status = db.Column(db.String(20), nullable=False, default="active", index=True)  # active|expired|cleared
+    confirm_count = db.Column(db.Integer, nullable=False, default=0)
+    dismiss_count = db.Column(db.Integer, nullable=False, default=0)
+    is_demo = db.Column(db.Boolean, nullable=False, default=False, index=True)
+    complaint_id = db.Column(db.Integer, db.ForeignKey("complaints.id"), nullable=True)  # optional escalation
+
+    reporter = db.relationship("User")
+    segment = db.relationship("RoadSegment", back_populates="reports")
+    confirmations = db.relationship("ReportConfirmation", back_populates="report", cascade="all, delete-orphan")
+    complaint = db.relationship("Complaint")
+    group_links = db.relationship(
+        "ReportLink", back_populates="report", cascade="all, delete-orphan",
+        foreign_keys="ReportLink.report_id"
+    )
+
+    @property
+    def is_active(self) -> bool:
+        from datetime import timezone
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        return self.status == "active" and self.expires_at > now
+
+    @property
+    def is_expired(self) -> bool:
+        from datetime import timezone
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        return self.expires_at <= now
+
+
+class ReportConfirmation(db.Model):
+    """A confirm/dismiss vote on a road report."""
+    __tablename__ = "report_confirmations"
+    id = db.Column(db.Integer, primary_key=True)
+    report_id = db.Column(db.Integer, db.ForeignKey("road_reports.id"), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    vote = db.Column(db.String(10), nullable=False)  # confirm|dismiss
+    at = db.Column(db.DateTime, nullable=False, default=utcnow)
+
+    report = db.relationship("RoadReport", back_populates="confirmations")
+    user = db.relationship("User")
+
+    __table_args__ = (
+        db.UniqueConstraint("report_id", "user_id", name="uq_report_confirmation_user"),
+    )
+
+
+class TrafficObservation(db.Model):
+    """A timestamped congestion observation for a segment (append-only history)."""
+    __tablename__ = "traffic_observations"
+    id = db.Column(db.Integer, primary_key=True)
+    segment_id = db.Column(db.Integer, db.ForeignKey("road_segments.id"), nullable=False, index=True)
+    observed_at = db.Column(db.DateTime, nullable=False, index=True)
+    period = db.Column(db.String(10), nullable=False)  # peak|offpeak
+    pcu_per_min = db.Column(db.Float, nullable=False)
+    stopped_ratio = db.Column(db.Float, nullable=False)
+    level = db.Column(db.String(10), nullable=False, index=True)  # low|medium|high
+    source = db.Column(db.String(20), nullable=False)  # video|manual|demo
+    job_id = db.Column(db.Integer, nullable=True)      # FK to traffic_jobs when added
+    threshold_version = db.Column(db.String(20))
+    is_demo = db.Column(db.Boolean, nullable=False, default=False, index=True)
+
+    segment = db.relationship("RoadSegment", back_populates="observations")
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Traffic video -> congestion
+# ---------------------------------------------------------------------------
+
+VIEWPOINT_PERIODS = ("peak", "offpeak")
+
+
+class Viewpoint(db.Model):
+    """A fixed camera viewpoint covering a road segment."""
+    __tablename__ = "viewpoints"
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    segment_id = db.Column(db.Integer, db.ForeignKey("road_segments.id"), nullable=True, index=True)
+    latitude = db.Column(db.Float, nullable=False)
+    longitude = db.Column(db.Float, nullable=False)
+    roi_polygon_json = db.Column(db.Text, nullable=True)      # GeoJSON Polygon
+    count_line_json = db.Column(db.Text, nullable=True)       # GeoJSON LineString
+    direction_label = db.Column(db.String(40))                # e.g. "towards DSCE"
+    is_demo = db.Column(db.Boolean, nullable=False, default=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+
+    segment = db.relationship("RoadSegment")
+    uploads = db.relationship("TrafficUpload", back_populates="viewpoint", cascade="all, delete-orphan")
+
+
+class TrafficUpload(db.Model):
+    """A recorded video clip uploaded for counting."""
+    __tablename__ = "traffic_uploads"
+    id = db.Column(db.Integer, primary_key=True)
+    viewpoint_id = db.Column(db.Integer, db.ForeignKey("viewpoints.id"), nullable=False, index=True)
+    stored_name = db.Column(db.String(120), nullable=False, unique=True)  # random name outside static/
+    recorded_at = db.Column(db.DateTime, nullable=False)   # when the video was recorded
+    period = db.Column(db.String(10), nullable=False)      # peak|offpeak
+    duration_s = db.Column(db.Float, nullable=True)
+    uploaded_by_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    uploaded_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    is_demo = db.Column(db.Boolean, nullable=False, default=False, index=True)
+
+    viewpoint = db.relationship("Viewpoint", back_populates="uploads")
+    uploaded_by = db.relationship("User")
+    jobs = db.relationship("TrafficJob", back_populates="upload", cascade="all, delete-orphan")
+
+
+class TrafficJob(db.Model):
+    """A counting job queued for the traffic worker."""
+    __tablename__ = "traffic_jobs"
+    id = db.Column(db.Integer, primary_key=True)
+    upload_id = db.Column(db.Integer, db.ForeignKey("traffic_uploads.id"), nullable=False, index=True)
+    status = db.Column(db.String(20), nullable=False, default="queued", index=True)  # queued|running|done|failed
+    model_name = db.Column(db.String(60))                  # e.g. "yolov8n"
+    conf_threshold = db.Column(db.Float, default=0.25)
+    frame_stride = db.Column(db.Integer, default=6)        # process every Nth frame (~5 fps at 30fps)
+    started_at = db.Column(db.DateTime, nullable=True)
+    finished_at = db.Column(db.DateTime, nullable=True)
+    error = db.Column(db.Text, nullable=True)
+
+    upload = db.relationship("TrafficUpload", back_populates="jobs")
+    counts = db.relationship("TrafficCount", back_populates="job", cascade="all, delete-orphan")
+
+
+class TrafficCount(db.Model):
+    """Per-window vehicle counts produced by a job."""
+    __tablename__ = "traffic_counts"
+    id = db.Column(db.Integer, primary_key=True)
+    job_id = db.Column(db.Integer, db.ForeignKey("traffic_jobs.id"), nullable=False, index=True)
+    window_start_s = db.Column(db.Float, nullable=False)   # seconds into the video
+    window_len_s = db.Column(db.Float, nullable=False)     # window length in seconds
+    per_class = db.Column(db.JSON, nullable=False)         # {"car": 4, "motorcycle": 2, ...}
+    pcu = db.Column(db.Float, nullable=False)              # passenger car units
+    stopped_ratio = db.Column(db.Float, nullable=False)    # fraction of tracks nearly stationary
+
+    job = db.relationship("TrafficJob", back_populates="counts")
+
+
+# PCU weights per vehicle class (per architecture.md)
+PCU_WEIGHTS = {
+    "motorcycle": 0.5,
+    "car": 1.0,
+    "auto": 0.8,
+    "bus": 2.5,
+    "truck": 2.5,
+}
+
+# Vehicle classes the detector reports (COCO mapping documented)
+VEHICLE_CLASSES = ("car", "motorcycle", "bus", "truck", "auto")
+
+# Congestion threshold defaults (calibrated per viewpoint class in Phase 3)
+DEFAULT_CONGESTION_THRESHOLDS = {
+    "low_max": 20.0,       # PCU/min <= 20 -> low
+    "high_min": 60.0,      # PCU/min >= 60 -> high
+    "stopped_high": 0.5,   # stopped_ratio >= 0.5 -> high regardless of count
+}
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 extension: Duplicate linking / incident groups
+# ---------------------------------------------------------------------------
+
+class ReportGroup(db.Model):
+    """Groups related road reports (duplicate reports of the same incident)."""
+    __tablename__ = "report_groups"
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=True)          # e.g. "Main Rd waterlogging"
+    representative_report_id = db.Column(db.Integer, db.ForeignKey("road_reports.id"), nullable=True)
+    segment_id = db.Column(db.Integer, db.ForeignKey("road_segments.id"), nullable=True, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    is_demo = db.Column(db.Boolean, nullable=False, default=False, index=True)
+
+    representative = db.relationship("RoadReport", foreign_keys=[representative_report_id])
+    segment = db.relationship("RoadSegment")
+    links = db.relationship("ReportLink", back_populates="group", cascade="all, delete-orphan")
+
+
+class ReportLink(db.Model):
+    """Links a road report to a group (marks it as a duplicate/related report)."""
+    __tablename__ = "report_links"
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey("report_groups.id"), nullable=False, index=True)
+    report_id = db.Column(db.Integer, db.ForeignKey("road_reports.id"), nullable=False, index=True)
+    linked_at = db.Column(db.DateTime, nullable=False, default=utcnow)
+    linked_by_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+
+    group = db.relationship("ReportGroup", back_populates="links")
+    report = db.relationship("RoadReport")
+    linked_by = db.relationship("User")
+
+    __table_args__ = (
+        db.UniqueConstraint("group_id", "report_id", name="uq_report_group_report"),
+    )

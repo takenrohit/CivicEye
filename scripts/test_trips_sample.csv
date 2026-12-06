@@ -1,0 +1,11 @@
+name,origin_lat,origin_lon,dest_lat,dest_lon,measured_seconds
+Trip 1 - DSCE Main Gate to Kumaraswamy Layout,12.9081,77.5665,12.9120,77.5710,480
+Trip 2 - DSCE to Kanakapura Road,12.9081,77.5665,12.9000,77.5600,360
+Trip 3 - Kumaraswamy Layout to BSK 2nd Stage,12.9120,77.5710,12.9200,77.5650,540
+Trip 4 - DSCE to JP Nagar,12.9081,77.5665,12.9050,77.5800,420
+Trip 5 - Local loop within pilot area,12.9081,77.5665,12.9100,77.5680,180
+Trip 6 - Peak hour trip to Banashankari,12.9081,77.5665,12.9150,77.5750,600
+Trip 7 - Off-peak trip to BSK 3rd Stage,12.9081,77.5665,12.9250,77.5550,510
+Trip 8 - Short trip to nearby shop,12.9081,77.5665,12.9090,77.5670,90
+Trip 9 - Cross-area trip to Jayanagar,12.9081,77.5665,12.9250,77.6000,720
+Trip 10 - Evening peak return trip,12.9120,77.5710,12.9081,77.5665,510

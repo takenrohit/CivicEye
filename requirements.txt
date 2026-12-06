@@ -10,3 +10,10 @@ Flask-Limiter==4.1.1
 pillow==13.0.0
 python-dotenv==1.2.4
 tzdata==2026.6
+# Phase 2 additions (road network, reports, routing)
+osmnx
+networkx
+shapely>=2
+pyproj
+numpy
+pandas

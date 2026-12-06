@@ -1,0 +1,145 @@
+{% extends "base.html" %}
+
+{% block title %}Route{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR91Ys=" crossorigin="anonymous"/>
+<style>
+  #route-map { height: 45vh; width: 100%; border: 1px solid #ddd; border-radius: 6px; margin-bottom: 1rem; }
+  .route-card { border-left: 4px solid #198754; }
+  .route-card.alt { border-left-color: #6c757d; }
+  .btn-plan { width: 100%; }
+  @media (max-width: 576px) { #route-map { height: 35vh; } }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="row mb-4">
+  <div class="col-12">
+    <h2>Plan a Route</h2>
+    <p class="text-muted small">Congestion-aware routing using Dijkstra. Shows alternatives vs the shortest (distance-only) route.
+       Data comes from periodic video observations and citizen reports — not live traffic.</p>
+    <div class="alert alert-warning small">
+      <strong>Safety:</strong> Do not use while riding or driving. Plan before you start your trip.
+    </div>
+  </div>
+</div>
+
+<form id="route-form" class="card p-3 mb-4">
+  <div class="row g-3">
+    <div class="col-md-5">
+      <label class="form-label small text-muted">Origin (lat, lon)</label>
+      <input type="text" class="form-control" id="origin" placeholder="e.g. 12.9081, 77.5665"
+             value="{{ config.MAP_DEFAULT_CENTER[0] }}, {{ config.MAP_DEFAULT_CENTER[1] }}" required>
+    </div>
+    <div class="col-md-5">
+      <label class="form-label small text-muted">Destination (lat, lon)</label>
+      <input type="text" class="form-control" id="destination" placeholder="e.g. 12.9120, 77.5710" required>
+    </div>
+    <div class="col-md-2 d-flex align-items-end">
+      <button type="submit" class="btn btn-primary btn-plan">Get routes</button>
+    </div>
+  </div>
+</form>
+
+<div id="route-results"></div>
+
+<div id="route-map"></div>
+
+{% block scripts %}
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
+<script>
+  const MAP_TOKEN = "{{ config.MAP_TILE_URL }}";
+  const MAP_ATTR = "{{ config.MAP_TILE_ATTRIBUTION }}";
+  const CENTER = {{ config.MAP_DEFAULT_CENTER | tojson }};
+  const ZOOM = {{ config.MAP_DEFAULT_ZOOM }};
+
+  const routeMap = L.map('route-map').setView(CENTER, ZOOM);
+  L.tileLayer(MAP_TOKEN, { attribution: MAP_ATTR, maxZoom: 19 }).addTo(routeMap);
+
+  const originMarker = L.marker(CENTER).addTo(routeMap);
+  const destMarker = L.marker(CENTER).addTo(routeMap);
+  const routeLayers = [];
+
+  function parseLatLon(s) {
+    const parts = s.split(',').map(p => parseFloat(p.trim()));
+    return parts.length === 2 ? [parts[0], parts[1]] : null;
+  }
+
+  function clearRoutes() {
+    routeLayers.forEach(l => routeMap.removeLayer(l));
+    routeLayers.length = 0;
+    document.getElementById('route-results').innerHTML = '';
+  }
+
+  async function planRoute() {
+    const o = parseLatLon(document.getElementById('origin').value);
+    const d = parseLatLon(document.getElementById('destination').value);
+    if (!o || !d) { alert('Enter valid coordinates as lat, lon'); return; }
+
+    clearRoutes();
+    originMarker.setLatLng(o);
+    destMarker.setLatLng(d);
+
+    try {
+      const res = await fetch(`/api/route?from=${o[0]},${o[1]}&to=${d[0]},${d[1]}`);
+      if (!res.ok) throw new Error('Routing failed');
+      const data = await res.json();
+
+      const resultsEl = document.getElementById('route-results');
+      let html = '<h5 class="mt-3">Route options</h5><div class="row">';
+
+      (data.routes || []).forEach((route, i) => {
+        const isBaseline = route.baseline;
+        const cardClass = 'route-card' + (i === 0 && !isBaseline ? '' : ' alt');
+        const coords = route.geometry.coordinates.map(c => [c[1], c[0]]);
+        const poly = L.polyline(coords, {
+          color: isBaseline ? '#6c757d' : '#198754',
+          weight: isBaseline ? 3 : 5,
+          opacity: 0.8,
+          dashArray: isBaseline ? '6,6' : null
+        }).addTo(routeMap);
+        routeLayers.push(poly);
+
+        const timeMin = Math.round(route.estimated_seconds / 60);
+        const distKm = (route.distance_m / 1000).toFixed(2);
+
+        html += `
+          <div class="col-md-6 mb-3">
+            <div class="card ${cardClass}">
+              <div class="card-body">
+                <h6 class="card-title">
+                  ${isBaseline ? 'Shortest (distance-only)' : 'Option ' + (i + 1)}
+                  ${route.recommended ? ' <span class="badge bg-success ms-2">Recommended</span>' : ''}
+                </h6>
+                <p class="card-text small">
+                  <strong>Time:</strong> ~${timeMin} min<br/>
+                  <strong>Distance:</strong> ${distKm} km<br/>
+                  ${route.explanation ? '<strong>Why:</strong> ' + route.explanation : ''}
+                </p>
+              </div>
+            </div>
+          </div>
+        `;
+      });
+      html += '</div>';
+      resultsEl.innerHTML = html;
+
+      if (data.bounds) {
+        routeMap.fitBounds(data.bounds.map(b => [b[1], b[0]]), { padding: [40, 40] });
+      }
+    } catch (e) {
+      document.getElementById('route-results').innerHTML =
+        '<div class="alert alert-danger">Route calculation failed: ' + e.message + '</div>';
+      console.error(e);
+    }
+  }
+
+  document.getElementById('route-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    planRoute();
+  });
+</script>
+{% endblock %}

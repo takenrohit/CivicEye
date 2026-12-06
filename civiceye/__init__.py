@@ -39,13 +39,27 @@ def create_app(config_object=None) -> Flask:
     def load_user(user_id):
         return db.session.get(User, int(user_id))
 
-    from .blueprints import api, auth, citizen, media, public, staff
+    from .blueprints import api, auth, citizen, media, map as map_bp, public, reports, staff, traffic
     app.register_blueprint(public.bp)
     app.register_blueprint(auth.bp)
     app.register_blueprint(citizen.bp)
     app.register_blueprint(staff.bp)
     app.register_blueprint(media.bp)
     app.register_blueprint(api.bp)
+    app.register_blueprint(map_bp.bp)
+    app.register_blueprint(reports.bp)
+    app.register_blueprint(traffic.bp)
+
+    # Load road graph for Phase 4 routing (if present)
+    from pathlib import Path
+    graph_path = Path(app.instance_path) / "graph" / "study_area.graphml"
+    if graph_path.exists():
+        from .services.routing.graph import load_road_graph
+        try:
+            load_road_graph(str(graph_path))
+            app.logger.info(f"Road graph loaded: {graph_path}")
+        except Exception as exc:  # pragma: no cover - runtime
+            app.logger.warning(f"Failed to load road graph: {exc}")
 
     from . import cli
     cli.register(app)
@@ -116,4 +130,19 @@ def _security_headers(app: Flask) -> None:
         # URLs are not leaked). The OSM tile servers block requests with no Referer.
         resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         resp.headers.setdefault("Permissions-Policy", "geolocation=(self), camera=(), microphone=()")
+        # Content Security Policy: allow our own origin, Bootstrap/Leaflet/Chart.js
+        # CDNs (with SRI hashes where possible), and OSM tile servers. Inline
+        # scripts/styles are needed for the map/navigate page code; consider
+        # moving them to static files and adding hashes in hardening.
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' "
+            "https://cdn.jsdelivr.net https://unpkg.com; "
+            "style-src 'self' 'unsafe-inline' "
+            "https://cdn.jsdelivr.net https://unpkg.com; "
+            "img-src 'self' data: https://tile.openstreetmap.org https://c.tile.openstreetmap.org; "
+            "connect-src 'self' https://tile.openstreetmap.org; "
+            "frame-ancestors 'none';",
+        )
         return resp
