@@ -24,6 +24,10 @@ from shapely.geometry import LineString, mapping
 # Ensure the package is importable when run as a script
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from civiceye import create_app  # noqa: E402
 from civiceye.extensions import db  # noqa: E402
 from civiceye.models import RoadSegment, utcnow  # noqa: E402
@@ -60,16 +64,24 @@ def _free_flow_kmph(highway) -> float:
     return float(DEFAULT_SPEEDS.get(str(highway), 20))
 
 
-def _edge_geometry_geojson(edge_data) -> str | None:
-    """Extract LineString geometry from OSMnx edge data as GeoJSON."""
+def _edge_geometry_geojson(edge_data, graph=None, u=None, v=None) -> str | None:
+    """Extract LineString geometry from OSMnx edge data (object or WKT string) as GeoJSON."""
     geom = edge_data.get("geometry")
+    if isinstance(geom, str):
+        try:
+            from shapely import wkt
+            geom = wkt.loads(geom)
+        except Exception:
+            geom = None
+    if geom is None and graph is not None and u is not None and v is not None:
+        un = graph.nodes.get(u, {})
+        vn = graph.nodes.get(v, {})
+        if ("x" in un or "lon" in un) and ("y" in un or "lat" in un) and ("x" in vn or "lon" in vn) and ("y" in vn or "lat" in vn):
+            geom = LineString([
+                (float(un.get("x", un.get("lon"))), float(un.get("y", un.get("lat")))),
+                (float(vn.get("x", vn.get("lon"))), float(vn.get("y", vn.get("lat")))),
+            ])
     if geom is None:
-        # Fallback: straight line from u to v node
-        u = edge_data.get("u")
-        v = edge_data.get("v")
-        if u is None or v is None:
-            return None
-        # OSMnx stores node coords; we don't have them here, so return None
         return None
     if hasattr(geom, "__geo_interface__"):
         return json.dumps(mapping(geom))
@@ -123,25 +135,49 @@ def _clean_graph_for_graphml(graph) -> nx.MultiDiGraph:
     return graph
 
 
-def build_graph(lat: float, lon: float, dist: int, demo: bool = False) -> None:
-    """Download OSM graph, save GraphML, and populate road_segments."""
-    print(f"Downloading OSM drivable network around ({lat}, {lon}) dist={dist}m ...")
-    graph = ox.graph_from_point((lat, lon), dist=dist, network_type="drive", simplify=True)
-    print(f"  Graph: {len(graph.nodes)} nodes, {len(graph.edges)} edges")
+def build_graph(lat: float, lon: float, dist: int, demo: bool = False,
+                overpass_url: str | None = None, from_graphml: bool = False) -> None:
+    """Download OSM graph (or read existing GraphML), save GraphML, and populate road_segments."""
+    if from_graphml and os.path.exists(GRAPHML_PATH):
+        print(f"Loading existing GraphML from {GRAPHML_PATH} ...")
+        graph = nx.read_graphml(GRAPHML_PATH)
+        print(f"  Graph: {len(graph.nodes)} nodes, {len(graph.edges)} edges")
+    else:
+        endpoints = [overpass_url] if overpass_url else [
+            "https://maps.mail.ru/osm/tools/overpass/api",
+            "https://overpass-api.de/api",
+            "https://overpass.private.coffee/api",
+        ]
+        ox.settings.overpass_rate_limit = False
+        ox.settings.requests_timeout = 45
+        graph = None
+        last_exc: Exception | None = None
+        for ep in endpoints:
+            print(f"Downloading OSM drivable network around ({lat}, {lon}) dist={dist}m via {ep} ...")
+            ox.settings.overpass_url = ep
+            try:
+                graph = ox.graph_from_point((lat, lon), dist=dist, network_type="drive", simplify=True)
+                break
+            except Exception as exc:
+                print(f"  Mirror {ep} failed: {exc}")
+                last_exc = exc
+        if graph is None:
+            raise RuntimeError(f"All Overpass endpoints failed: {last_exc}")
+        print(f"  Graph: {len(graph.nodes)} nodes, {len(graph.edges)} edges")
 
-    # Project to UTM for accurate lengths, then back to lat/lon for storage
-    graph = ox.project_graph(graph, to_crs="EPSG:32643")  # UTM zone 43N (Bengaluru)
-    graph = ox.add_edge_speeds(graph)
-    graph = ox.add_edge_travel_times(graph)
-    graph = ox.project_graph(graph, to_crs="EPSG:4326")  # back to WGS84
+        # Project to UTM for accurate lengths, then back to lat/lon for storage
+        graph = ox.project_graph(graph, to_crs="EPSG:32643")  # UTM zone 43N (Bengaluru)
+        graph = ox.add_edge_speeds(graph)
+        graph = ox.add_edge_travel_times(graph)
+        graph = ox.project_graph(graph, to_crs="EPSG:4326")  # back to WGS84
 
-    # Clean non-serializable attributes before GraphML export
-    graph = _clean_graph_for_graphml(graph)
+        # Clean non-serializable attributes before GraphML export
+        graph = _clean_graph_for_graphml(graph)
 
-    # Save GraphML for the routing engine
-    os.makedirs(os.path.dirname(GRAPHML_PATH), exist_ok=True)
-    nx.write_graphml(graph, GRAPHML_PATH)
-    print(f"  GraphML saved to {GRAPHML_PATH}")
+        # Save GraphML for the routing engine
+        os.makedirs(os.path.dirname(GRAPHML_PATH), exist_ok=True)
+        nx.write_graphml(graph, GRAPHML_PATH)
+        print(f"  GraphML saved to {GRAPHML_PATH}")
 
     # Populate road_segments table
     app = create_app()
@@ -162,8 +198,8 @@ def build_graph(lat: float, lon: float, dist: int, demo: bool = False) -> None:
             name = data.get("name")
             if isinstance(name, list):
                 name = name[0] if name else None
-            oneway = bool(data.get("oneway", False))
-            geom_json = _edge_geometry_geojson(data)
+            oneway = str(data.get("oneway", False)).lower() in ("true", "1", "yes")
+            geom_json = _edge_geometry_geojson(data, graph=graph, u=u, v=v)
 
             osm_id = data.get("osmid")
             if isinstance(osm_id, str):
@@ -172,6 +208,8 @@ def build_graph(lat: float, lon: float, dist: int, demo: bool = False) -> None:
                     parsed = json.loads(osm_id)
                     if isinstance(parsed, list) and parsed:
                         osm_id = parsed[0]
+                    elif isinstance(parsed, int):
+                        osm_id = parsed
                     else:
                         osm_id = None
                 except (ValueError, TypeError):
@@ -211,10 +249,11 @@ def main() -> None:
     parser.add_argument("--lon", type=float, default=DEFAULT_LON, help="Centre longitude")
     parser.add_argument("--dist", type=int, default=DEFAULT_DIST, help="Radius in metres")
     parser.add_argument("--demo", action="store_true", help="Flag segments as demo data")
+    parser.add_argument("--from-graphml", action="store_true", help="Populate DB from existing GraphML without downloading")
     args = parser.parse_args()
 
     try:
-        build_graph(args.lat, args.lon, args.dist, demo=args.demo)
+        build_graph(args.lat, args.lon, args.dist, demo=args.demo, from_graphml=args.from_graphml)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
