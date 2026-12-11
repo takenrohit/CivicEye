@@ -109,7 +109,7 @@ def plan(origin_lat: float, origin_lon: float,
     try:
         path = nx.dijkstra_path(cost_graph, origin_node, dest_node, weight="weight")
         edges = _path_edges(cost_graph, list(zip(path[:-1], path[1:])))
-        route = _build_route(cost_graph, edges, ctx, recommended=True)
+        route = _build_route(cost_graph, graph, edges, ctx, recommended=True)
         if route is not None:
             routes.append(route)
     except (nx.NetworkXNoPath, nx.NodeNotFound):
@@ -158,7 +158,7 @@ def plan(origin_lat: float, origin_lon: float,
                 if edge_set in seen_edge_sets:
                     continue
                 seen_edge_sets.add(edge_set)
-                route = _build_route(cost_graph, edges, ctx)
+                route = _build_route(cost_graph, graph, edges, ctx)
                 if route is not None:
                     routes.append(route)
         except (nx.NetworkXNoPath, nx.NodeNotFound):
@@ -170,11 +170,14 @@ def plan(origin_lat: float, origin_lon: float,
         baseline_graph.add_node(int(n), **g.nodes[n])
     for u, v, key, data in g.edges(keys=True, data=True):
         length = _edge_length(g, u, v, key)
-        baseline_graph.add_edge(int(u), int(v), key=int(key), weight=length, length=length)
+        baseline_graph.add_edge(
+            int(u), int(v), key=int(key), weight=length, length=length,
+            free_flow_sec=_edge_free_flow_seconds(g, u, v, key),
+        )
     try:
         bpath = nx.dijkstra_path(baseline_graph, origin_node, dest_node, weight="weight")
         bedges = _path_edges(baseline_graph, list(zip(bpath[:-1], bpath[1:])))
-        baseline_route = _build_route(baseline_graph, bedges, ctx, baseline=True)
+        baseline_route = _build_route(baseline_graph, graph, bedges, ctx, baseline=True)
         if baseline_route is not None:
             # Baseline uses free-flow seconds only
             baseline_route = Route(
@@ -219,7 +222,7 @@ def _path_edges(graph, node_pairs) -> list[tuple[int, int, int]]:
     return edges
 
 
-def _build_route(graph, edges: list[tuple[int, int, int]],
+def _build_route(nx_graph, road_graph: RoadGraph, edges: list[tuple[int, int, int]],
                  ctx: RoutingContext, baseline: bool = False,
                  recommended: bool = False) -> Optional[Route]:
     """Build a Route from a list of edges."""
@@ -234,8 +237,8 @@ def _build_route(graph, edges: list[tuple[int, int, int]],
     nodes = [edges[0][0]]
 
     for u, v, key in edges:
-        seg = graph.edge(u, v, key) if hasattr(graph, 'edge') else None
-        data = graph.get_edge_data(u, v, key)
+        seg = road_graph.edge(u, v, key) if road_graph is not None else None
+        data = nx_graph.get_edge_data(u, v, key)
         if data is None:
             continue
         length = float(data.get("length", 0.0))

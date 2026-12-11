@@ -194,6 +194,35 @@ class TestPlanner:
         # So recommended should now be A->C direct (216s < 324s)
         assert rec2.estimated_seconds < 300  # A->C direct route
 
+    def test_route_retains_penalty_and_explanation_when_congested(self, app):
+        """A route traversing a congested edge must report penalty_seconds > 0 and explanation."""
+        _make_segment(app, 1, length_m=500.0, speed=20.0, osm_id=101)
+        _make_segment(app, 2, length_m=500.0, speed=20.0, osm_id=102)
+        _make_segment(app, 3, length_m=1200.0, speed=20.0, osm_id=103)
+
+        rg = _make_graph()
+        with app.app_context():
+            # Medium congestion on seg 1 (mult 1.6 -> 144s + 90s = 234s) and seg 3 (1200m -> 216*1.6 = 345.6s)
+            # So A->B->C (234s) is still recommended, and MUST include the congestion penalty & explanation.
+            _db.session.add(TrafficObservation(
+                segment_id=1, observed_at=_utcnow_naive(),
+                period="peak", pcu_per_min=35.0, stopped_ratio=0.2,
+                level="medium", source="video", is_demo=False,
+            ))
+            _db.session.add(TrafficObservation(
+                segment_id=3, observed_at=_utcnow_naive(),
+                period="peak", pcu_per_min=35.0, stopped_ratio=0.2,
+                level="medium", source="video", is_demo=False,
+            ))
+            _db.session.commit()
+            ctx = build_routing_context(now=_utcnow_naive(), time_of_day="peak")
+            routes = plan(12.9081, 77.5665, 12.9083, 77.5667, rg, ctx, k=3)
+            rec = routes[0]
+            assert rec.recommended is True
+            assert rec.penalty_seconds > 0
+            assert rec.estimated_seconds > rec.free_flow_seconds
+            assert "medium congestion" in rec.explanation
+
 
 class TestGraphCoverage:
     def test_segment_coverage_zero_when_no_graph(self):
@@ -220,3 +249,25 @@ class TestRouteAPI:
         data = resp.get_json()
         assert "error" in data
         assert "graph" in data["error"].lower()
+
+    def test_route_with_graph_returns_geometry_and_bounds(self, app, client):
+        """When road_graph is loaded, /api/route returns routes with LineString geometry and bounds."""
+        from civiceye.services.routing.graph import road_graph
+        rg = _make_graph()
+        old_graph, old_edges, old_loaded = road_graph._graph, road_graph._edges, road_graph._loaded
+        try:
+            road_graph._graph = rg._graph
+            road_graph._edges = rg._edges
+            road_graph._loaded = True
+            resp = client.get("/api/route?from=12.9081,77.5665&to=12.9083,77.5667")
+            assert resp.status_code == 200
+            data = resp.get_json()
+            assert len(data["routes"]) >= 1
+            assert data["bounds"] is not None
+            first = data["routes"][0]
+            assert first["geometry"]["type"] == "LineString"
+            assert len(first["geometry"]["coordinates"]) >= 2
+        finally:
+            road_graph._graph = old_graph
+            road_graph._edges = old_edges
+            road_graph._loaded = old_loaded
