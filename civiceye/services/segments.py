@@ -57,12 +57,14 @@ class SegmentIndex:
 
     def __init__(self) -> None:
         self._segments: list[dict] = []
+        self._geom_segments: list[dict] = []
         self._tree: STRtree | None = None
         self._built = False
 
     def rebuild(self) -> None:
         self._segments = _load_segments()
-        geoms = [s["geom"] for s in self._segments if s["geom"] is not None]
+        self._geom_segments = [s for s in self._segments if s["geom"] is not None]
+        geoms = [s["geom"] for s in self._geom_segments]
         if geoms:
             self._tree = STRtree(geoms)
         else:
@@ -79,10 +81,10 @@ class SegmentIndex:
         point = Point(lon, lat)  # Shapely uses (x, y) = (lon, lat)
 
         candidates: list[dict] = []
-        if self._tree is not None:
+        if self._tree is not None and self._geom_segments:
             nearest = self._tree.nearest(point)
             if nearest is not None:
-                candidates.append(self._segments[int(nearest)])
+                candidates.append(self._geom_segments[int(nearest)])
         else:
             candidates = self._segments
 

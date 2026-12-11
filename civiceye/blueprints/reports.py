@@ -20,13 +20,17 @@ def index():
         rtype = request.form.get("type")
         lat = request.form.get("latitude")
         lon = request.form.get("longitude")
+        if lat and not lon and "," in lat:
+            parts = [p.strip() for p in lat.split(",", 1)]
+            if len(parts) == 2:
+                lat, lon = parts[0], parts[1]
         description = request.form.get("description", "").strip()
 
         if rtype not in REPORT_TYPES:
-            flash("Invalid report type.", "error")
+            flash("Invalid report type.", "danger")
             return redirect(url_for("reports.index"))
         if not valid_coordinates(lat, lon):
-            flash("Invalid coordinates.", "error")
+            flash("Invalid coordinates.", "danger")
             return redirect(url_for("reports.index"))
         lat, lon = float(lat), float(lon)
 

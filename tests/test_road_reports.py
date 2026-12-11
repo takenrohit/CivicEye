@@ -405,3 +405,34 @@ class TestDuplicateLinking:
         assert resp.status_code == 200
         data = resp.get_json()
         assert data["group_deleted"] is True
+
+
+class TestPagesAndHtmlForms:
+    def test_public_map_and_navigate_pages_render(self, client):
+        assert client.get("/map").status_code == 200
+        assert client.get("/navigate").status_code == 200
+
+    def test_html_report_form_submission(self, app, client, citizen):
+        _make_segment(app)
+        login(client, "alice@example.com")
+        resp = client.post("/reports/", data={
+            "type": "pothole",
+            "latitude": "12.9081",
+            "longitude": "77.5665",
+            "description": "Reported via HTML form",
+        }, follow_redirects=True)
+        assert resp.status_code == 200
+        assert b"Road report submitted" in resp.data
+
+    def test_segment_snap_ignores_none_geometries(self, app):
+        with app.app_context():
+            _db.session.add(RoadSegment(
+                osm_way_id=999, u_node=1, v_node=2, name="No Geom", highway="residential",
+                length_m=50.0, free_flow_kmph=20.0, geometry_geojson=None, oneway=False, is_demo=False,
+            ))
+            _db.session.commit()
+            _make_segment(app, lat=12.9081, lon=77.5665, name="Valid Road")
+            refresh_segment_index()
+            res = segment_index.snap(12.9081, 77.5665)
+            assert res is not None
+            assert res.name == "Valid Road"

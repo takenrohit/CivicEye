@@ -17,7 +17,6 @@
   .seg-medium { color: #ffc107; stroke-width: 4; stroke-dasharray: 6,6; }
   .seg-high { color: #dc3545; stroke-width: 6; }
   .seg-none { color: #6c757d; stroke-width: 2; stroke-dasharray: 4,4; }
-  .seg-none { color: #6c757d; stroke-width: 2; stroke-dasharray: 4,4; }
   .rep-heavy_traffic { fill: #dc3545; }
   .rep-blocked_lane { fill: #fd7e14; }
   .rep-full_block { fill: #d63384; }
@@ -100,6 +99,8 @@
     </div>
   </div>
 </div>
+<div id="map-status" class="small text-muted mb-2"></div>
+{% endblock %}
 
 {% block scripts %}
 <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
@@ -109,6 +110,8 @@
   const MAP_ATTR = "{{ config.MAP_TILE_ATTRIBUTION }}";
   const CENTER = {{ config.MAP_DEFAULT_CENTER | tojson }};
   const ZOOM = {{ config.MAP_DEFAULT_ZOOM }};
+  const IS_AUTH = {{ 'true' if current_user.is_authenticated else 'false' }};
+  const CSRF_TOKEN = "{{ csrf_token() }}";
 
   const map = L.map('map', { zoomControl: true }).setView(CENTER, ZOOM);
 
@@ -118,7 +121,14 @@
   }).addTo(map);
 
   const segLayers = {};
-  const reportLayers = {};
+  let reportLayers = {};
+  let segCount = 0;
+
+  function escHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, ch => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
 
   const levelStyle = {
     low:   { color: '#198754', weight: 3, opacity: 0.8 },
@@ -136,26 +146,48 @@
     road_work:     '#6c757d',
   };
 
+  function updateStatus(repCount) {
+    const el = document.getElementById('map-status');
+    el.textContent = `Loaded ${segCount} road segment(s) and ${repCount} active road report(s).`;
+  }
+
   async function loadSegments() {
     try {
       const res = await fetch('/api/segments');
       const data = await res.json();
-      data.features.forEach(f => {
+      segCount = (data.features || []).length;
+      (data.features || []).forEach(f => {
         const level = f.properties.level || 'none';
         const style = levelStyle[level] || levelStyle.none;
-        const coords = f.geometry.coordinates.map(c => [c[1], c[0]]);
+        const coords = (f.geometry.coordinates || []).map(c => [c[1], c[0]]);
+        if (coords.length < 2) return;
         const poly = L.polyline(coords, style).addTo(map);
         poly.bindPopup(`
-          <strong>${f.properties.name || 'Unnamed road'}</strong><br/>
-          ${f.properties.highway || ''} · ${f.properties.length_m} m<br/>
-          Congestion: <span class="level-badge level-${level}">${level}</span>
+          <strong>${escHtml(f.properties.name || 'Unnamed road')}</strong><br/>
+          ${escHtml(f.properties.highway || '')} · ${f.properties.length_m} m<br/>
+          Congestion: <span class="level-badge level-${escHtml(level)}">${escHtml(level)}</span>
           ${f.properties.observed_at ? '<br/>Observed: ' + new Date(f.properties.observed_at).toLocaleString() : ''}
         `);
         segLayers[f.properties.id] = poly;
       });
+      updateStatus(Object.keys(reportLayers).length);
     } catch (e) {
       console.error('Failed to load segments', e);
     }
+  }
+
+  async function voteReport(publicId, vote) {
+    const res = await fetch(`/api/reports/${encodeURIComponent(publicId)}/vote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRFToken': CSRF_TOKEN },
+      body: JSON.stringify({ vote }),
+    });
+    const d = await res.json();
+    if (!res.ok) {
+      alert(d.error || 'Could not record vote');
+      return;
+    }
+    loadReports();
   }
 
   async function loadReports() {
@@ -166,23 +198,33 @@
       const data = await res.json();
       Object.values(reportLayers).forEach(l => map.removeLayer(l));
       reportLayers = {};
-      data.features.forEach(f => {
+      const features = data.features || [];
+      features.forEach(f => {
         const props = f.properties;
         const c = typeColor[props.type] || '#6c757d';
         const marker = L.circleMarker([props.latitude, props.longitude], {
           radius: 7, color: c, fillColor: c, fillOpacity: 0.7, weight: 2
         }).addTo(map);
         const ageMin = props.age_minutes ?? 0;
+        const voteBtns = IS_AUTH
+          ? `<div class="mt-2 d-flex gap-1">
+               <button class="btn btn-xs btn-outline-success py-0 px-1" onclick="voteReport('${escHtml(props.public_id)}','confirm')">Confirm</button>
+               <button class="btn btn-xs btn-outline-secondary py-0 px-1" onclick="voteReport('${escHtml(props.public_id)}','dismiss')">Dismiss</button>
+             </div>`
+          : '';
         marker.bindPopup(`
           <div class="report-popup">
-            <strong style="color:${c}">▲ ${props.type.replace('_',' ')}</strong><br/>
+            <strong style="color:${c}">▲ ${escHtml(props.type.replace('_',' '))}</strong><br/>
+            ${props.segment_name ? 'Road: ' + escHtml(props.segment_name) + '<br/>' : ''}
             Age: about ${ageMin} min ago<br/>
             Confirmations: ${props.confirm_count} · Dismissals: ${props.dismiss_count}<br/>
-            ${props.description ? props.description : '<em>No description</em>'}
+            ${props.description ? escHtml(props.description) : '<em>No description</em>'}
+            ${voteBtns}
           </div>
         `);
         reportLayers[props.public_id] = marker;
       });
+      updateStatus(features.length);
     } catch (e) {
       console.error('Failed to load reports', e);
     }
