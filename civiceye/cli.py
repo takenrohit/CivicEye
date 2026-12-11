@@ -237,7 +237,7 @@ def register(app):
     @app.cli.command("expire-reports")
     def expire_reports():
         """Mark expired road reports as 'expired' (computed on read, but tidies stored status)."""
-        from ..services.report_lifecycle import apply_expiry_on_read
+        from .services.report_lifecycle import apply_expiry_on_read
         n = apply_expiry_on_read()
         click.echo(f"Marked {n} report(s) as expired.")
 
