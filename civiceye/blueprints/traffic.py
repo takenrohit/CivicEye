@@ -48,7 +48,10 @@ def index():
     viewpoints = db.session.execute(
         db.select(Viewpoint).order_by(Viewpoint.created_at.desc())
     ).scalars().all()
-    return render_template("staff/traffic/index.html", viewpoints=viewpoints)
+    jobs = db.session.execute(
+        db.select(TrafficJob).order_by(TrafficJob.id.desc()).limit(20)
+    ).scalars().all()
+    return render_template("staff/traffic/index.html", viewpoints=viewpoints, jobs=jobs)
 
 
 @bp.route("/viewpoints", methods=["POST"])
@@ -58,22 +61,29 @@ def create_viewpoint():
     if err:
         return err
     data = request.get_json(silent=True) or {}
-    name = data.get("name", "").strip()
+    name = (data.get("name") or "").strip()
     lat = data.get("latitude")
     lon = data.get("longitude")
     segment_id = data.get("segment_id")
     roi = data.get("roi_polygon_json")
     line = data.get("count_line_json")
-    direction = data.get("direction_label", "").strip() or None
+    direction = (data.get("direction_label") or "").strip() or None
 
     if not name or not valid_coordinates(lat, lon):
         return jsonify({"error": "name and valid coordinates required"}), 400
+
+    resolved_seg_id = int(segment_id) if segment_id else None
+    if resolved_seg_id is None:
+        from ..services.segments import snap_to_segment
+        snap = snap_to_segment(float(lat), float(lon))
+        if snap is not None:
+            resolved_seg_id = snap.id
 
     vp = Viewpoint(
         name=name,
         latitude=float(lat),
         longitude=float(lon),
-        segment_id=int(segment_id) if segment_id else None,
+        segment_id=resolved_seg_id,
         roi_polygon_json=roi,
         count_line_json=line,
         direction_label=direction,
@@ -193,7 +203,7 @@ def upload_jobs(upload_id):
         return err
     jobs = db.session.execute(
         db.select(TrafficJob).where(TrafficJob.upload_id == upload_id)
-        .order_by(TrafficJob.created_at.desc())
+        .order_by(TrafficJob.id.desc())
     ).scalars().all()
     return jsonify([{
         "id": j.id, "status": j.status, "model_name": j.model_name,
@@ -252,22 +262,28 @@ def job_detail(job_id):
 @bp.route("/jobs/<int:job_id>/process", methods=["POST"])
 @login_required
 def process_job(job_id):
-    """Manually trigger processing of a queued job (runs inline)."""
+    """Manually trigger processing of a queued/failed job (runs inline)."""
     err = _staff_required()
     if err:
         return err
+    job = db.session.get(TrafficJob, job_id)
+    if job is None:
+        return jsonify({"error": "not found"}), 404
     from ..traffic.worker import run_once
     from ..traffic.detector import YoloDetector, FakeDetector
     app = current_app._get_current_object()
-    # Use fake detector if YOLO unavailable
-    try:
-        detector = YoloDetector(model_name="yolov8n")
-        if not detector.available:
-            detector = FakeDetector(model_name="fake")
-    except Exception:
+    detector = YoloDetector(model_name=job.model_name or "yolov8n", conf=job.conf_threshold)
+    if not detector.available:
         detector = FakeDetector(model_name="fake")
-    n = run_once(app, detector)
-    return jsonify({"processed": n})
+    n = run_once(app, detector, job_id=job_id)
+    db.session.refresh(job)
+    return jsonify({
+        "processed": n,
+        "job_id": job.id,
+        "status": job.status,
+        "detector": detector.model_name,
+        "error": job.error,
+    })
 
 
 def valid_coordinates(lat, lon) -> bool:

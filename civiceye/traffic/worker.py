@@ -10,6 +10,10 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from civiceye import create_app  # noqa: E402
 from civiceye.extensions import db  # noqa: E402
 from civiceye.models import (  # noqa: E402
@@ -31,28 +35,80 @@ def _classify(level_pcu_per_min: float, stopped_ratio: float,
     """Classify congestion level from PCU/min and stopped ratio."""
     if stopped_ratio >= thresholds.get("stopped_high", 0.5):
         return "high"
-    if pcu_per_min >= thresholds.get("high_min", 60.0):
+    if level_pcu_per_min >= thresholds.get("high_min", 60.0):
         return "high"
-    if pcu_per_min > thresholds.get("low_max", 20.0):
+    if level_pcu_per_min > thresholds.get("low_max", 20.0):
         return "medium"
     return "low"
 
 
-def run_once(app, detector, threshold_version: str = "v1") -> int:
-    """Process one queued job. Returns number of jobs processed."""
+def _parse_pixel_roi(raw_json: str | None) -> list[tuple[float, float]] | None:
+    """Parse ROI polygon in pixel coords `[[x, y], ...]` or `[{'x': ..., 'y': ...}]`."""
+    if not raw_json:
+        return None
+    try:
+        items = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(items, list) or len(items) < 3:
+        return None
+    pts: list[tuple[float, float]] = []
+    for p in items:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            pts.append((float(p[0]), float(p[1])))
+        elif isinstance(p, dict) and "x" in p and "y" in p:
+            pts.append((float(p["x"]), float(p["y"])))
+        else:
+            # Skip geographic lat/lon polygons; ROI mask operates in pixel space.
+            return None
+    return pts if len(pts) >= 3 else None
+
+
+def _parse_pixel_line(raw_json: str | None) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Parse a 2-point counting line in pixel coords `[[x1, y1], [x2, y2]]` or `[{'x':..,'y':..}, ...]`."""
+    if not raw_json:
+        return None
+    try:
+        items = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(items, list) or len(items) != 2:
+        return None
+    pts: list[tuple[float, float]] = []
+    for p in items:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            pts.append((float(p[0]), float(p[1])))
+        elif isinstance(p, dict) and "x" in p and "y" in p:
+            pts.append((float(p["x"]), float(p["y"])))
+        else:
+            return None
+    return (pts[0], pts[1])
+
+
+def run_once(app, detector, threshold_version: str = "v1", job_id: int | None = None) -> int:
+    """Process one queued job (or the specified job_id). Returns number of jobs processed."""
     with app.app_context():
-        job = db.session.execute(
-            db.select(TrafficJob).where(TrafficJob.status == "queued")
-            .order_by(TrafficJob.id).limit(1)
-        ).scalar_one_or_none()
+        query = db.select(TrafficJob)
+        if job_id is not None:
+            query = query.where(TrafficJob.id == job_id)
+        else:
+            query = query.where(TrafficJob.status == "queued").order_by(TrafficJob.id)
+        job = db.session.execute(query.limit(1)).scalar_one_or_none()
         if job is None:
+            return 0
+        if job_id is not None and job.status not in ("queued", "failed"):
             return 0
 
         job.status = "running"
+        job.error = None
         job.started_at = _utcnow_naive()
         db.session.commit()
 
         try:
+            if not getattr(detector, "available", True):
+                err = getattr(detector, "init_error", None) or "detector unavailable"
+                raise RuntimeError(f"Detector unavailable: {err}")
+
             upload = db.session.get(TrafficUpload, job.upload_id)
             if upload is None:
                 raise RuntimeError("Upload not found")
@@ -61,16 +117,10 @@ def run_once(app, detector, threshold_version: str = "v1") -> int:
             upload_dir = app.config["UPLOAD_DIR"]
             video_path = os.path.join(upload_dir, upload.stored_name)
 
-            # Viewpoint config
+            # Viewpoint config (pixel ROI + pixel count line if configured)
             vp = db.session.get(Viewpoint, upload.viewpoint_id) if upload.viewpoint_id else None
-            roi = None
-            count_line = None
-            if vp and vp.roi_polygon_json:
-                roi = [(p["lat"], p["lon"]) for p in json.loads(vp.roi_polygon_json)]
-            if vp and vp.count_line_json:
-                line = json.loads(vp.count_line_json)
-                count_line = ((line[0]["lat"], line[0]["lon"]),
-                              (line[1]["lat"], line[1]["lon"]))
+            roi = _parse_pixel_roi(vp.roi_polygon_json) if vp else None
+            count_line = _parse_pixel_line(vp.count_line_json) if vp else None
 
             cfg = CountingConfig(
                 frame_stride=job.frame_stride,
@@ -83,8 +133,15 @@ def run_once(app, detector, threshold_version: str = "v1") -> int:
             # Determine period from upload
             period = upload.period or "offpeak"
 
-            # Store counts + observations
+            # Resolve segment_id (snap viewpoint if unmapped)
             segment_id = vp.segment_id if vp else None
+            if vp is not None and segment_id is None:
+                from civiceye.services.segments import snap_to_segment
+                snap = snap_to_segment(vp.latitude, vp.longitude)
+                if snap is not None:
+                    segment_id = snap.id
+                    vp.segment_id = segment_id
+
             thresholds = {
                 "low_max": 20.0,
                 "high_min": 60.0,
@@ -103,24 +160,22 @@ def run_once(app, detector, threshold_version: str = "v1") -> int:
                 db.session.add(tc)
                 db.session.flush()
 
-                obs_level = _classify(
-                    pcu_per_min(wr.pcu, wr.window_len_s),
-                    wr.stopped_ratio,
-                    thresholds,
-                )
-                obs = TrafficObservation(
-                    segment_id=segment_id,
-                    observed_at=_utcnow_naive(),
-                    period=period,
-                    pcu_per_min=pcu_per_min(wr.pcu, wr.window_len_s),
-                    stopped_ratio=wr.stopped_ratio,
-                    level=obs_level,
-                    source="video",
-                    job_id=job.id,
-                    threshold_version=threshold_version,
-                    is_demo=upload.is_demo,
-                )
-                db.session.add(obs)
+                if segment_id is not None:
+                    rate = pcu_per_min(wr.pcu, wr.window_len_s)
+                    obs_level = _classify(rate, wr.stopped_ratio, thresholds)
+                    obs = TrafficObservation(
+                        segment_id=segment_id,
+                        observed_at=_utcnow_naive(),
+                        period=period,
+                        pcu_per_min=rate,
+                        stopped_ratio=wr.stopped_ratio,
+                        level=obs_level,
+                        source="video",
+                        job_id=job.id,
+                        threshold_version=threshold_version,
+                        is_demo=upload.is_demo,
+                    )
+                    db.session.add(obs)
 
             job.status = "done"
             job.finished_at = _utcnow_naive()
