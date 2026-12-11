@@ -24,14 +24,19 @@
     </button>
     <div class="collapse navbar-collapse" id="nav">
       <ul class="navbar-nav me-auto">
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('map.index') }}">Road map</a></li>
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('map.navigate') }}">Plan route</a></li>
         {% if current_user.is_authenticated and current_user.role == 'citizen' %}
+          <li class="nav-item"><a class="nav-link" href="{{ url_for('reports.index') }}">Road reports</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('citizen.dashboard') }}">Dashboard</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('citizen.new_complaint') }}">Report an issue</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('citizen.my_complaints') }}">My complaints</a></li>
         {% elif current_user.is_authenticated and current_user.is_staff %}
+          <li class="nav-item"><a class="nav-link" href="{{ url_for('reports.index') }}">Road reports</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('staff.dashboard') }}">Dashboard</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('staff.complaints') }}">Complaints</a></li>
-          <li class="nav-item"><a class="nav-link" href="{{ url_for('staff.map_view') }}">Map</a></li>
+          <li class="nav-item"><a class="nav-link" href="{{ url_for('staff.map_view') }}">Staff map</a></li>
+          <li class="nav-item"><a class="nav-link" href="{{ url_for('traffic.index') }}">Traffic video</a></li>
           <li class="nav-item"><a class="nav-link" href="{{ url_for('staff.reopen_requests') }}">Reopen requests</a></li>
           {% if current_user.is_admin %}
           <li class="nav-item dropdown">
