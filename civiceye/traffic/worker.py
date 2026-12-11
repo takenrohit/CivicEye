@@ -115,7 +115,8 @@ def run_once(app, detector, threshold_version: str = "v1") -> int:
                     pcu_per_min=pcu_per_min(wr.pcu, wr.window_len_s),
                     stopped_ratio=wr.stopped_ratio,
                     level=obs_level,
-                    source="video",
+                    # Fake-detector runs are test data: routing reads only source="video".
+                    source="fake_test" if detector.model_name == "fake" else "video",
                     job_id=job.id,
                     threshold_version=threshold_version,
                     is_demo=upload.is_demo,
