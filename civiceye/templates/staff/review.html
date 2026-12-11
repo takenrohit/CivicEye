@@ -65,6 +65,18 @@
   </div>
 
   <div class="col-lg-6">
+    <div class="card mb-3 {{ 'border-success' if routing.active else '' }}"><div class="card-body small">
+      <h2 class="h6">Route planner effect</h2>
+      {% if routing.active %}
+        <span class="badge text-bg-success"><span aria-hidden="true">✓</span> Affects routing</span>
+        Routes avoid this road segment (reviewed risk {{ c.reviewed_risk }}/5).
+        <a href="{{ url_for('map.navigate', lat=c.latitude, lon=c.longitude, data='demo' if c.is_demo else 'real') }}">Try a route here</a>
+      {% else %}
+        <span class="badge text-bg-secondary"><span aria-hidden="true">–</span> Not affecting routes</span> {{ routing.why }}
+      {% endif %}
+      <div class="text-muted mt-1">Potholes and waterlogging affect routes once a reviewer sets both the category and the risk. Resolving or rejecting clears it.</div>
+    </div></div>
+
     <div class="card mb-3"><div class="card-body">
       <h2 class="h6">Priority breakdown</h2>
       {{ priority_table(pr) }}

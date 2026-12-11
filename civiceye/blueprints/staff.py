@@ -183,8 +183,9 @@ def review(public_id):
     reopen_reqs = ReopenRequest.query.filter_by(complaint_id=c.id).order_by(ReopenRequest.created_at.desc()).all()
     mapped = db.session.get(CategoryDepartment, c.effective_category)
     suggested_dep = c.department_id or (mapped.department_id if mapped else None)
+    from ..services.complaint_routing import routing_state
     return render_template("staff/review.html", c=c, pr=_priority(c), nearby=nearby, can_act=can_act(current_user, c),
-                           suggested_dep=suggested_dep,
+                           suggested_dep=suggested_dep, routing=routing_state(c),
                            next_statuses=allowed_next(c.status), departments=Department.query.all(),
                            reviewers=reviewers, reopen_reqs=reopen_reqs, risk_labels=priority.RISK_LABELS,
                            location_labels=priority.LOCATION_LABELS, cfg=cfg)
@@ -192,6 +193,19 @@ def review(public_id):
 
 def _back(c):
     return redirect(url_for("staff.review", public_id=c.public_id))
+
+
+def _sync_routing(c):
+    """Keep the route planner in step with the reviewed complaint (see services/complaint_routing.py)."""
+    from ..services.complaint_routing import sync_complaint
+    sync_complaint(c)
+
+
+def _routing_flash(c) -> str:
+    from ..services.complaint_routing import routing_state
+    db.session.flush()
+    st = routing_state(c)
+    return " Route planner: " + ("now avoids this road." if st["active"] else st["why"])
 
 
 @bp.route("/complaints/<public_id>/category", methods=["POST"])
@@ -208,8 +222,9 @@ def set_category(public_id):
     record_event(c, current_user, "category", public_note=f"Category confirmed by reviewer: {CATEGORIES[new]}.",
                  internal_note=request.form.get("internal_note", "").strip() or None,
                  details={"from": old, "to": new, "submitted": c.submitted_category, "by": "reviewer"})
+    _sync_routing(c)
     db.session.commit()
-    flash("Reviewed category saved.", "success")
+    flash("Reviewed category saved." + _routing_flash(c), "success")
     return _back(c)
 
 
@@ -235,8 +250,9 @@ def set_risk(public_id):
     c.reviewed_risk, c.location_sensitivity, c.location_rationale = risk, loc, rationale or None
     record_event(c, current_user, "risk", internal_note=request.form.get("internal_note", "").strip() or None,
                  details={"before": before, "after": {"risk": risk, "location": loc, "rationale": rationale}})
+    _sync_routing(c)
     db.session.commit()
-    flash("Risk and location context saved.", "success")
+    flash("Risk and location context saved." + _routing_flash(c), "success")
     return _back(c)
 
 
@@ -312,8 +328,9 @@ def set_status(public_id):
             db.session.add(Attachment(complaint_id=c.id, uploaded_by_id=current_user.id, kind="resolution",
                                       stored_name=s.stored_name, mime_type=s.mime_type, width=s.width,
                                       height=s.height, size_bytes=s.size_bytes))
+        _sync_routing(c)
         db.session.commit()
-        flash(f"Status changed to {STATUS_LABELS[c.status]}.", "success")
+        flash(f"Status changed to {STATUS_LABELS[c.status]}." + _routing_flash(c), "success")
     except (WorkflowError, UploadError) as exc:
         db.session.rollback()
         flash(str(exc), "danger")
@@ -356,6 +373,7 @@ def decide_reopen(req_id):
     try:
         if request.form.get("decision") == "approve":
             approve_reopen(req, current_user, note)
+            _sync_routing(req.complaint)
         else:
             decline_reopen(req, current_user, note)
         db.session.commit()
