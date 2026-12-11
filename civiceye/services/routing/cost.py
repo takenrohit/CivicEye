@@ -1,45 +1,57 @@
-"""Edge cost model for congestion-aware routing (Phase 4)."""
+"""Edge cost model for report- and congestion-aware routing.
+
+cost(edge) = free-flow time x congestion multiplier + report penalty
+
+Report penalty (seconds):
+  * reports with a reviewed risk (mirrored from a reviewer-confirmed complaint):
+    SEVERITY_PENALTY_SECONDS[risk] x SEVERITY_TYPE_MULTIPLIER[type]
+  * other quick reports: REPORT_PENALTY_SECONDS[type]
+  * unverified quick reports (no reviewer, no other user confirming) count at
+    UNVERIFIED_WEIGHT; reports dismissed by 2+ more users than confirmed are ignored
+  * only short-lived types (heavy traffic, blocked lane) fade over 2 hours;
+    potholes and waterlogging count fully until they expire or are resolved
+  * several reports on one road count once (the largest), so repeated
+    submissions cannot dominate
+  * a report applies to both directions of a two-way road
+
+Congestion comes only from real video observations (source="video").
+All weights are project design choices, not validated values.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import datetime, timezone
 
 from ...extensions import db
-from ...models import RoadReport, TrafficObservation, REPORT_PENALTY_SECONDS, FULL_BLOCK_CONFIRMATIONS
+from ...models import (FULL_BLOCK_CONFIRMATIONS, REPORT_PENALTY_SECONDS, SEVERITY_PENALTY_SECONDS,
+                       SEVERITY_TYPE_MULTIPLIER, TRANSIENT_REPORT_TYPES, UNVERIFIED_WEIGHT, RoadReport,
+                       RoadSegment, TrafficObservation)
 from ...services.report_lifecycle import apply_expiry_on_read
 
-
-# Congestion multipliers per level (tunable; stored in config for tuning)
-CONGESTION_MULTIPLIER = {
-    "low": 1.0,
-    "medium": 1.6,
-    "high": 2.6,
-}
+CONGESTION_MULTIPLIER = {"low": 1.0, "medium": 1.6, "high": 2.6}
+TRANSIENT_FADE_MIN = 120.0
+LABELS = {"pothole": "pothole", "waterlogging": "waterlogging", "heavy_traffic": "heavy traffic",
+          "blocked_lane": "blocked lane", "road_work": "road work", "full_block": "road blocked"}
 
 
 @dataclass(frozen=True)
 class RoutingContext:
-    """Context for edge cost computation.
-
-    Observations and reports are pre-loaded in bulk to avoid per-edge
-    database queries during Dijkstra.
-    """
+    """Pre-loaded observations and reports, so Dijkstra does no per-edge DB queries."""
     now: datetime
     time_of_day: str  # "peak" or "offpeak"
-    freshness_horizon_min: int = 180   # observations fade to "no data" after 3h
-    freshness_full_min: int = 60       # full weight within 1h
-    # segment_id -> latest TrafficObservation
-    observations: dict[int, TrafficObservation] = field(default_factory=dict)
-    # segment_id -> list of active RoadReports
-    reports: dict[int, list[RoadReport]] = field(default_factory=dict)
+    freshness_horizon_min: int = 180
+    freshness_full_min: int = 60
+    observations: dict[int, TrafficObservation] = field(default_factory=dict)  # segment_id -> latest
+    reports: dict[int, list[RoadReport]] = field(default_factory=dict)  # segment_id -> active reports
 
 
 @dataclass(frozen=True)
 class EdgeCost:
     seconds: float
     blocked: bool
-    reasons: list[str]  # human-readable reasons for the cost
+    reasons: list[str]
+    penalty_seconds: float = 0.0
+    report_ids: tuple = ()
 
 
 def _utcnow_naive() -> datetime:
@@ -47,7 +59,6 @@ def _utcnow_naive() -> datetime:
 
 
 def _freshness_weight(observed_at: datetime, ctx: RoutingContext) -> float:
-    """Linear fade from 1.0 (fresh) to 0.0 (stale) over the horizon."""
     if observed_at is None:
         return 0.0
     age_min = (ctx.now - observed_at).total_seconds() / 60.0
@@ -58,104 +69,109 @@ def _freshness_weight(observed_at: datetime, ctx: RoutingContext) -> float:
     return 1.0 - (age_min - ctx.freshness_full_min) / (ctx.freshness_horizon_min - ctx.freshness_full_min)
 
 
-def build_routing_context(now: datetime | None = None,
-                          time_of_day: str = "peak") -> RoutingContext:
-    """Bulk-load all observations and reports for efficient edge cost computation."""
-    if now is None:
-        now = _utcnow_naive()
-
-    # Mark expired reports
+def build_routing_context(now: datetime | None = None, time_of_day: str = "peak",
+                          is_demo: bool = False) -> RoutingContext:
+    """Bulk-load the latest real observations and active reports for one data set (demo or real)."""
+    now = now or _utcnow_naive()
     apply_expiry_on_read()
 
-    # Latest observation per segment
-    obs_rows = db.session.execute(
-        db.select(TrafficObservation.segment_id, TrafficObservation)
-        .group_by(TrafficObservation.segment_id)
-        .having(TrafficObservation.observed_at == db.func.max(TrafficObservation.observed_at))
+    observations: dict[int, TrafficObservation] = {}
+    obs_rows = db.session.scalars(
+        db.select(TrafficObservation)
+        .where(TrafficObservation.source == "video", TrafficObservation.is_demo.is_(bool(is_demo)))
+        .order_by(TrafficObservation.observed_at)
     ).all()
-    observations = {row[0]: row[1] for row in obs_rows}
+    for o in obs_rows:  # ordered ascending, so the last one per segment wins
+        observations[o.segment_id] = o
 
-    # Active reports per segment
-    report_rows = db.session.execute(
-        db.select(RoadReport).where(
-            RoadReport.status == "active",
-            RoadReport.expires_at > now,
-        )
-    ).scalars().all()
+    report_rows = db.session.scalars(
+        db.select(RoadReport).where(RoadReport.status == "active", RoadReport.expires_at > now,
+                                    RoadReport.is_demo.is_(bool(is_demo)), RoadReport.segment_id.isnot(None))
+    ).all()
     reports: dict[int, list[RoadReport]] = {}
-    for r in report_rows:
-        reports.setdefault(r.segment_id, []).append(r)
+    if report_rows:
+        seg_ids = {r.segment_id for r in report_rows}
+        segs = {s.id: s for s in RoadSegment.query.filter(RoadSegment.id.in_(seg_ids)).all()}
+        # The reverse direction of a two-way road is a separate segment: apply the report there too.
+        pairs = {(s.v_node, s.u_node) for s in segs.values()}
+        reverse: dict[tuple, list[int]] = {}
+        if pairs:
+            for s in RoadSegment.query.filter(RoadSegment.u_node.in_([p[0] for p in pairs])).all():
+                if (s.u_node, s.v_node) in pairs:
+                    reverse.setdefault((s.u_node, s.v_node), []).append(s.id)
+        for r in report_rows:
+            reports.setdefault(r.segment_id, []).append(r)
+            s = segs.get(r.segment_id)
+            if s is not None:
+                for rid in reverse.get((s.v_node, s.u_node), []):
+                    if rid != r.segment_id:
+                        reports.setdefault(rid, []).append(r)
 
-    return RoutingContext(
-        now=now,
-        time_of_day=time_of_day,
-        observations=observations,
-        reports=reports,
-    )
+    return RoutingContext(now=now, time_of_day=time_of_day, observations=observations, reports=reports)
+
+
+def report_penalty(r: RoadReport, now: datetime) -> tuple[float, str]:
+    """Penalty in seconds for one report, and a human-readable reason. (0, "") if ignored."""
+    if r.dismiss_count >= r.confirm_count + 2:
+        return 0.0, ""
+    if r.severity is not None and r.type in SEVERITY_TYPE_MULTIPLIER:
+        base = SEVERITY_PENALTY_SECONDS.get(r.severity, 120) * SEVERITY_TYPE_MULTIPLIER[r.type]
+        basis = f"reviewed risk {r.severity}/5"
+    else:
+        base = float(REPORT_PENALTY_SECONDS.get(r.type) or 0)
+        basis = "quick report"
+    verified = r.verified or r.confirm_count >= 1
+    weight = 1.0 if verified else UNVERIFIED_WEIGHT
+    age_min = max((now - r.created_at).total_seconds() / 60.0, 0.0)
+    if r.type in TRANSIENT_REPORT_TYPES:
+        weight *= max(0.0, 1.0 - age_min / TRANSIENT_FADE_MIN)
+    penalty = base * weight
+    if penalty <= 0:
+        return 0.0, ""
+    age = f"{round(age_min)} min" if age_min < 120 else (f"{round(age_min / 60)} h" if age_min < 2880
+                                                        else f"{round(age_min / 1440)} days")
+    status = "reviewer-verified" if r.verified else ("confirmed by another user" if verified else "unverified")
+    return penalty, f"{LABELS.get(r.type, r.type)} ({basis}, {status}, reported {age} ago): +{round(penalty)} s"
 
 
 def edge_cost(seg, ctx: RoutingContext) -> EdgeCost | None:
-    """Compute the traversal cost (seconds) for a road segment.
-
-    Returns None if the edge is fully blocked (infinite cost).
-    Uses pre-loaded observations/reports from ctx (no per-edge DB queries).
-    """
+    """Traversal cost (seconds) for a graph edge. None means the edge is blocked."""
     from .graph import EdgeInfo
     if not isinstance(seg, EdgeInfo):
-        # Allow passing a RoadSegment-like object too
         return _edge_cost_from_model(seg, ctx)
 
-    reasons: list[str] = []
-    now = ctx.now
-
-    # Base free-flow time
     t0 = seg.length_m / (seg.free_flow_kmph / 3.6) if seg.free_flow_kmph > 0 else float("inf")
+    reasons: list[str] = []
 
-    # Congestion from latest traffic observation (pre-loaded)
     cong_mult = 1.0
-    obs_reason = ""
     if seg.segment_id is not None:
         obs = ctx.observations.get(seg.segment_id)
         if obs is not None:
             w = _freshness_weight(obs.observed_at, ctx)
-            base_mult = CONGESTION_MULTIPLIER.get(obs.level, 1.0)
-            # Blend between free-flow and congested based on freshness
-            cong_mult = 1.0 + (base_mult - 1.0) * w
-            age_min = round((now - obs.observed_at).total_seconds() / 60)
+            cong_mult = 1.0 + (CONGESTION_MULTIPLIER.get(obs.level, 1.0) - 1.0) * w
             if w > 0:
-                obs_reason = f"{obs.level} congestion observed {age_min} min ago"
+                age_min = round((ctx.now - obs.observed_at).total_seconds() / 60)
+                reasons.append(f"{obs.level} relative traffic density observed {age_min} min ago (video count)")
 
-    # Penalties from active road reports (pre-loaded)
-    penalty_seconds = 0.0
-    blocked = False
-    report_reasons: list[str] = []
+    best_penalty, best_reason, ids = 0.0, "", []
     if seg.segment_id is not None:
         for r in ctx.reports.get(seg.segment_id, []):
-            penalty = REPORT_PENALTY_SECONDS.get(r.type)
-            if penalty is None:
-                # full_block -> remove edge if enough confirmations
-                if r.confirm_count >= FULL_BLOCK_CONFIRMATIONS:
-                    blocked = True
-                    report_reasons.append(f"full block ({r.public_id})")
+            if r.type == "full_block":
+                if r.confirm_count >= FULL_BLOCK_CONFIRMATIONS or r.verified:
+                    return None
                 continue
-            # Age decay: older reports count less
-            age_min = (now - r.created_at).total_seconds() / 60.0
-            decay = max(0.0, 1.0 - age_min / 120.0)  # fade over 2h
-            penalty_seconds += penalty * decay
-            report_reasons.append(f"{r.type} (+{penalty}s, {round(age_min)} min old)")
+            p, why = report_penalty(r, ctx.now)
+            if p > 0:
+                ids.append(r.public_id)
+                if p > best_penalty:
+                    best_penalty, best_reason = p, why
+    if best_reason:
+        reasons.append(best_reason + (f" ({len(ids)} reports, counted once)" if len(ids) > 1 else ""))
 
-    if blocked:
-        return None
-
-    total_seconds = t0 * cong_mult + penalty_seconds
-    if obs_reason:
-        reasons.append(obs_reason)
-    reasons.extend(report_reasons)
-
-    return EdgeCost(seconds=total_seconds, blocked=blocked, reasons=reasons)
+    return EdgeCost(seconds=t0 * cong_mult + best_penalty, blocked=False, reasons=reasons,
+                    penalty_seconds=best_penalty, report_ids=tuple(ids))
 
 
 def _edge_cost_from_model(seg, ctx: RoutingContext) -> EdgeCost:
-    """Cost from a plain RoadSegment model (no graph edge info)."""
     t0 = seg.length_m / (seg.free_flow_kmph / 3.6) if seg.free_flow_kmph > 0 else float("inf")
     return EdgeCost(seconds=t0, blocked=False, reasons=["free flow"])

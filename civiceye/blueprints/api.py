@@ -115,10 +115,14 @@ def reports():
     from ..models import RoadSegment
     from sqlalchemy import select
 
-    is_demo = current_user.is_demo if current_user.is_authenticated else False
+    if request.args.get("data") in ("demo", "real"):
+        is_demo = request.args.get("data") == "demo"
+    else:
+        is_demo = current_user.is_demo if current_user.is_authenticated else False
     query = select(RoadReport).where(
         RoadReport.is_demo == is_demo,
         RoadReport.status == "active",
+        RoadReport.expires_at > _utcnow_naive(),
     )
     bbox = request.args.get("bbox")
     if bbox:
@@ -146,6 +150,10 @@ def reports():
             "confirm_count": r.confirm_count,
             "dismiss_count": r.dismiss_count,
             "description": r.description,
+            "severity": r.severity,
+            "verified": bool(r.verified),
+            "from_photo_complaint": r.complaint_id is not None and bool(r.verified),
+            "affects_routing": r.segment_id is not None,
         })
     return jsonify({"type": "FeatureCollection", "features": [
         {"type": "Feature", "properties": x,
@@ -246,12 +254,34 @@ def route():
 
     if not road_graph.loaded:
         return jsonify({"error": "road graph not loaded. Run flask build-graph first."}), 503
+    if not (valid_coordinates(from_lat, from_lon) and valid_coordinates(to_lat, to_lon)):
+        return jsonify({"error": "invalid coordinates"}), 400
 
-    k = min(int(request.args.get("k", 3)), 5)
-    ctx = build_routing_context(now=_utcnow_naive(), time_of_day="peak")
+    from ..services.routing.planner import avoided_reasons
+    try:
+        k = max(1, min(int(request.args.get("k", 3)), 5))
+    except ValueError:
+        k = 3
+    is_demo = request.args.get("data") == "demo"
+    ctx = build_routing_context(now=_utcnow_naive(), time_of_day="peak", is_demo=is_demo)
     routes = plan(from_lat, from_lon, to_lat, to_lon, road_graph, ctx, k=k)
+    if not routes:
+        return jsonify({"error": "No route found. Choose two different points on roads inside the study area "
+                                 "(about 1.5 km around DSCE)."}), 400
+
+    recommended = next((r for r in routes if r.recommended), None)
+    baseline = next((r for r in routes if r.baseline), None)
+    avoided = avoided_reasons(baseline, recommended, ctx, road_graph) if baseline and recommended else []
+    all_pts = [p for r in routes for p in road_graph.path_latlons(r.edges)]
+    bounds = ([[min(p[0] for p in all_pts), min(p[1] for p in all_pts)],
+               [max(p[0] for p in all_pts), max(p[1] for p in all_pts)]] if all_pts else None)
 
     return jsonify({
+        "data_label": "DEMO (synthetic)" if is_demo else "Pilot data",
+        "avoided": avoided,
+        "same_as_shortest": bool(baseline and recommended and baseline.nodes == recommended.nodes),
+        "bounds": bounds,
+        "note": "Times are estimates from assumed road speeds plus report penalties, not live traffic.",
         "routes": [
             {
                 "recommended": r.recommended,
@@ -262,6 +292,8 @@ def route():
                 "free_flow_seconds": r.free_flow_seconds,
                 "penalty_seconds": r.penalty_seconds,
                 "explanation": r.explanation,
+                "reasons": list(r.reasons),
+                "coords": road_graph.path_latlons(r.edges),
                 "nodes": r.nodes,
                 "edges": r.edges,
             }

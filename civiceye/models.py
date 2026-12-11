@@ -284,6 +284,18 @@ REPORT_PENALTY_SECONDS = {
 # Confirmations needed for a full_block to remove an edge
 FULL_BLOCK_CONFIRMATIONS = 2
 
+# Penalty (seconds added to a road segment) for reports with a reviewed risk 1..5.
+# Design choices, not validated values. Large enough that a confirmed severe
+# pothole makes the router take a short detour.
+SEVERITY_PENALTY_SECONDS = {1: 30, 2: 60, 3: 120, 4: 200, 5: 300}
+SEVERITY_TYPE_MULTIPLIER = {"pothole": 1.0, "waterlogging": 1.5}
+# Only short-lived conditions fade with age; potholes/waterlogging last until expiry or resolution.
+TRANSIENT_REPORT_TYPES = {"heavy_traffic", "blocked_lane"}
+# Unverified quick reports (no reviewer, no second user confirming) count at half weight.
+UNVERIFIED_WEIGHT = 0.5
+# Complaint categories that are mirrored into road reports once a reviewer confirms them.
+ROUTING_CATEGORIES = {"pothole": "pothole", "waterlogging": "waterlogging"}
+
 
 class RoadSegment(db.Model):
     """A road segment from OSMnx, simplified to a single drivable edge."""
@@ -323,6 +335,10 @@ class RoadReport(db.Model):
     dismiss_count = db.Column(db.Integer, nullable=False, default=0)
     is_demo = db.Column(db.Boolean, nullable=False, default=False, index=True)
     complaint_id = db.Column(db.Integer, db.ForeignKey("complaints.id"), nullable=True)  # optional escalation
+    # Set when the report mirrors a reviewer-confirmed complaint: reviewed risk 1..5
+    # drives the routing penalty, and verified reports count at full weight.
+    severity = db.Column(db.Integer, nullable=True)
+    verified = db.Column(db.Boolean, nullable=False, default=False, server_default=db.false())
 
     reporter = db.relationship("User")
     segment = db.relationship("RoadSegment", back_populates="reports")
