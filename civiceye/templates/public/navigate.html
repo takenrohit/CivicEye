@@ -35,10 +35,22 @@
     </div>
     <div class="col-md-5">
       <label class="form-label small text-muted">Destination (lat, lon)</label>
-      <input type="text" class="form-control" id="destination" placeholder="e.g. 12.9120, 77.5710" required>
+      <input type="text" class="form-control" id="destination" placeholder="e.g. 12.9120, 77.5710"
+             value="12.9120, 77.5710" required>
     </div>
     <div class="col-md-2 d-flex align-items-end">
       <button type="submit" class="btn btn-primary btn-plan">Get routes</button>
+    </div>
+  </div>
+  <div class="mt-2 small text-muted d-flex flex-wrap gap-3 align-items-center">
+    <span>Click map to set:</span>
+    <div class="form-check form-check-inline mb-0">
+      <input class="form-check-input" type="radio" name="pickTarget" id="pick-origin" value="origin">
+      <label class="form-check-label" for="pick-origin">Origin</label>
+    </div>
+    <div class="form-check form-check-inline mb-0">
+      <input class="form-check-input" type="radio" name="pickTarget" id="pick-dest" value="destination" checked>
+      <label class="form-check-label" for="pick-dest">Destination</label>
     </div>
   </div>
 </form>
@@ -46,6 +58,7 @@
 <div id="route-results"></div>
 
 <div id="route-map"></div>
+{% endblock %}
 
 {% block scripts %}
 <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
@@ -59,14 +72,25 @@
   const routeMap = L.map('route-map').setView(CENTER, ZOOM);
   L.tileLayer(MAP_TOKEN, { attribution: MAP_ATTR, maxZoom: 19 }).addTo(routeMap);
 
-  const originMarker = L.marker(CENTER).addTo(routeMap);
-  const destMarker = L.marker(CENTER).addTo(routeMap);
+  const originMarker = L.marker(CENTER).addTo(routeMap).bindPopup('Origin');
+  const destMarker = L.marker([12.9120, 77.5710]).addTo(routeMap).bindPopup('Destination');
   const routeLayers = [];
 
   function parseLatLon(s) {
     const parts = s.split(',').map(p => parseFloat(p.trim()));
-    return parts.length === 2 ? [parts[0], parts[1]] : null;
+    return (parts.length === 2 && !Number.isNaN(parts[0]) && !Number.isNaN(parts[1])) ? [parts[0], parts[1]] : null;
   }
+
+  routeMap.on('click', (e) => {
+    const target = document.querySelector('input[name="pickTarget"]:checked')?.value || 'destination';
+    const val = `${e.latlng.lat.toFixed(6)}, ${e.latlng.lng.toFixed(6)}`;
+    document.getElementById(target).value = val;
+    if (target === 'origin') {
+      originMarker.setLatLng(e.latlng);
+    } else {
+      destMarker.setLatLng(e.latlng);
+    }
+  });
 
   function clearRoutes() {
     routeLayers.forEach(l => routeMap.removeLayer(l));
@@ -85,38 +109,46 @@
 
     try {
       const res = await fetch(`/api/route?from=${o[0]},${o[1]}&to=${d[0]},${d[1]}`);
-      if (!res.ok) throw new Error('Routing failed');
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Routing failed');
 
       const resultsEl = document.getElementById('route-results');
+      if (!data.routes || data.routes.length === 0) {
+        resultsEl.innerHTML = '<div class="alert alert-info">No route found between these coordinates in the study area.</div>';
+        return;
+      }
+
       let html = '<h5 class="mt-3">Route options</h5><div class="row">';
 
-      (data.routes || []).forEach((route, i) => {
+      data.routes.forEach((route, i) => {
         const isBaseline = route.baseline;
-        const cardClass = 'route-card' + (i === 0 && !isBaseline ? '' : ' alt');
-        const coords = route.geometry.coordinates.map(c => [c[1], c[0]]);
-        const poly = L.polyline(coords, {
-          color: isBaseline ? '#6c757d' : '#198754',
-          weight: isBaseline ? 3 : 5,
-          opacity: 0.8,
-          dashArray: isBaseline ? '6,6' : null
-        }).addTo(routeMap);
-        routeLayers.push(poly);
+        const cardClass = 'route-card' + (route.recommended && !isBaseline ? '' : ' alt');
+        const coords = (route.geometry && route.geometry.coordinates ? route.geometry.coordinates : []).map(c => [c[1], c[0]]);
+        if (coords.length >= 2) {
+          const poly = L.polyline(coords, {
+            color: isBaseline ? '#6c757d' : (route.recommended ? '#198754' : '#0d6efd'),
+            weight: isBaseline ? 3 : (route.recommended ? 5 : 4),
+            opacity: 0.85,
+            dashArray: isBaseline ? '6,6' : null
+          }).addTo(routeMap);
+          routeLayers.push(poly);
+        }
 
-        const timeMin = Math.round(route.estimated_seconds / 60);
+        const timeMin = route.estimated_minutes ?? Math.round(route.estimated_seconds / 60);
         const distKm = (route.distance_m / 1000).toFixed(2);
+        const penaltySec = Math.round(route.penalty_seconds || 0);
 
         html += `
           <div class="col-md-6 mb-3">
             <div class="card ${cardClass}">
               <div class="card-body">
                 <h6 class="card-title">
-                  ${isBaseline ? 'Shortest (distance-only)' : 'Option ' + (i + 1)}
+                  ${isBaseline ? 'Shortest (distance-only baseline)' : 'Option ' + (i + 1)}
                   ${route.recommended ? ' <span class="badge bg-success ms-2">Recommended</span>' : ''}
                 </h6>
-                <p class="card-text small">
-                  <strong>Time:</strong> ~${timeMin} min<br/>
-                  <strong>Distance:</strong> ${distKm} km<br/>
+                <p class="card-text small mb-0">
+                  <strong>Estimated time:</strong> ~${timeMin} min (${Math.round(route.estimated_seconds)} s)${penaltySec > 0 ? ` · +${penaltySec} s delay` : ''}<br/>
+                  <strong>Distance:</strong> ${distKm} km (${Math.round(route.distance_m)} m)<br/>
                   ${route.explanation ? '<strong>Why:</strong> ' + route.explanation : ''}
                 </p>
               </div>
@@ -127,7 +159,7 @@
       html += '</div>';
       resultsEl.innerHTML = html;
 
-      if (data.bounds) {
+      if (data.bounds && data.bounds.length === 2) {
         routeMap.fitBounds(data.bounds.map(b => [b[1], b[0]]), { padding: [40, 40] });
       }
     } catch (e) {

@@ -50,13 +50,14 @@ def create_app(config_object=None) -> Flask:
     app.register_blueprint(reports.bp)
     app.register_blueprint(traffic.bp)
 
-    # Load road graph for Phase 4 routing (if present)
+    # Load road graph for Phase 4 routing (if present and not under unit tests)
     from pathlib import Path
     graph_path = Path(app.instance_path) / "graph" / "study_area.graphml"
-    if graph_path.exists():
+    if not app.config.get("TESTING") and graph_path.exists():
         from .services.routing.graph import load_road_graph
         try:
-            load_road_graph(str(graph_path))
+            with app.app_context():
+                load_road_graph(str(graph_path))
             app.logger.info(f"Road graph loaded: {graph_path}")
         except Exception as exc:  # pragma: no cover - runtime
             app.logger.warning(f"Failed to load road graph: {exc}")
@@ -141,8 +142,8 @@ def _security_headers(app: Flask) -> None:
             "https://cdn.jsdelivr.net https://unpkg.com; "
             "style-src 'self' 'unsafe-inline' "
             "https://cdn.jsdelivr.net https://unpkg.com; "
-            "img-src 'self' data: https://tile.openstreetmap.org https://c.tile.openstreetmap.org; "
-            "connect-src 'self' https://tile.openstreetmap.org; "
+            "img-src 'self' data: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://cdn.jsdelivr.net https://unpkg.com; "
+            "connect-src 'self' https://tile.openstreetmap.org https://*.tile.openstreetmap.org; "
             "frame-ancestors 'none';",
         )
         return resp

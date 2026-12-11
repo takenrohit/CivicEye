@@ -65,19 +65,30 @@ def segments():
     apply_expiry_on_read()
     from ..models import RoadSegment, TrafficObservation
     from sqlalchemy import select
+    import json as _json
 
     is_demo = current_user.is_demo if current_user.is_authenticated else False
     segments = db.session.scalars(
         select(RoadSegment).where(RoadSegment.is_demo == is_demo)
     ).all()
+    if is_demo and not segments:
+        segments = db.session.scalars(
+            select(RoadSegment).where(RoadSegment.is_demo.is_(False))
+        ).all()
+
+    # Bulk-load latest observation per segment in one query
+    obs_rows = db.session.execute(
+        select(TrafficObservation)
+        .where(TrafficObservation.is_demo == is_demo)
+        .order_by(TrafficObservation.observed_at.asc())
+    ).scalars().all()
+    latest_by_seg: dict[int, TrafficObservation] = {}
+    for o in obs_rows:
+        latest_by_seg[o.segment_id] = o
+
     features = []
     for seg in segments:
-        latest = db.session.execute(
-            select(TrafficObservation)
-            .where(TrafficObservation.segment_id == seg.id)
-            .order_by(TrafficObservation.observed_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
+        latest = latest_by_seg.get(seg.id)
         props = {
             "id": seg.id,
             "name": seg.name,
@@ -94,7 +105,6 @@ def segments():
             props["observed_at"] = None
             props["period"] = None
         try:
-            import json as _json
             geom = _json.loads(seg.geometry_geojson) if seg.geometry_geojson else None
         except Exception:
             geom = None
@@ -180,7 +190,7 @@ def create_report():
         type=rtype,
         latitude=lat,
         longitude=lon,
-        description=str(payload.get("description", ""))[:1000],
+        description=(str(payload.get("description") or "").strip()[:1000]) or None,
         expires_at=compute_expires_at(rtype),
         is_demo=current_user.is_demo,
     )
@@ -251,22 +261,64 @@ def route():
     ctx = build_routing_context(now=_utcnow_naive(), time_of_day="peak")
     routes = plan(from_lat, from_lon, to_lat, to_lon, road_graph, ctx, k=k)
 
+    def _route_coords(r) -> list[list[float]]:
+        import json as _json
+        g = road_graph.graph()
+        coords: list[list[float]] = []
+        for u, v, key in r.edges:
+            seg = road_graph.edge(u, v, key)
+            edge_pts: list[list[float]] = []
+            if seg and seg.geometry_geojson:
+                try:
+                    gj = _json.loads(seg.geometry_geojson)
+                    if gj.get("type") == "LineString" and gj.get("coordinates"):
+                        edge_pts = [[float(p[0]), float(p[1])] for p in gj["coordinates"]]
+                except (ValueError, TypeError):
+                    edge_pts = []
+            if not edge_pts and g is not None:
+                for nid in (u, v):
+                    ndata = g.nodes.get(str(nid)) or g.nodes.get(nid)
+                    if ndata and ("x" in ndata or "lon" in ndata) and ("y" in ndata or "lat" in ndata):
+                        lon = float(ndata.get("x", ndata.get("lon")))
+                        lat = float(ndata.get("y", ndata.get("lat")))
+                        edge_pts.append([lon, lat])
+            if edge_pts:
+                if coords and coords[-1] == edge_pts[0]:
+                    coords.extend(edge_pts[1:])
+                else:
+                    coords.extend(edge_pts)
+        return coords
+
+    serialized = []
+    all_lons: list[float] = []
+    all_lats: list[float] = []
+    for r in routes:
+        coords = _route_coords(r)
+        for lon, lat in coords:
+            all_lons.append(lon)
+            all_lats.append(lat)
+        serialized.append({
+            "recommended": r.recommended,
+            "baseline": r.baseline,
+            "distance_m": r.distance_m,
+            "estimated_seconds": r.estimated_seconds,
+            "estimated_minutes": round(r.estimated_seconds / 60, 1),
+            "free_flow_seconds": r.free_flow_seconds,
+            "penalty_seconds": r.penalty_seconds,
+            "explanation": r.explanation,
+            "nodes": r.nodes,
+            "edges": r.edges,
+            "geometry": {"type": "LineString", "coordinates": coords},
+        })
+
+    bounds = (
+        [[min(all_lons), min(all_lats)], [max(all_lons), max(all_lats)]]
+        if all_lons and all_lats else None
+    )
+
     return jsonify({
-        "routes": [
-            {
-                "recommended": r.recommended,
-                "baseline": r.baseline,
-                "distance_m": r.distance_m,
-                "estimated_seconds": r.estimated_seconds,
-                "estimated_minutes": round(r.estimated_seconds / 60, 1),
-                "free_flow_seconds": r.free_flow_seconds,
-                "penalty_seconds": r.penalty_seconds,
-                "explanation": r.explanation,
-                "nodes": r.nodes,
-                "edges": r.edges,
-            }
-            for r in routes
-        ],
+        "routes": serialized,
+        "bounds": bounds,
     })
 
 

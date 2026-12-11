@@ -50,8 +50,9 @@ class RoadGraph:
         from ...extensions import db
         from sqlalchemy import select
 
-        # Build a lookup: osm_way_id -> segment
+        # Build lookups: (u_node, v_node) -> segment_id (exact), fallback osm_way_id -> segment_id
         rows = db.session.execute(select(RoadSegment)).scalars().all()
+        uv_to_seg = {(int(r.u_node), int(r.v_node)): r.id for r in rows}
         way_to_seg = {r.osm_way_id: r.id for r in rows if r.osm_way_id is not None}
 
         for u, v, k, data in self._graph.edges(keys=True, data=True):
@@ -68,7 +69,9 @@ class RoadGraph:
                     osm_id = None
             elif isinstance(osm_id, list):
                 osm_id = osm_id[0] if osm_id else None
-            seg_id = way_to_seg.get(int(osm_id)) if osm_id is not None else None
+            seg_id = uv_to_seg.get((int(u), int(v)))
+            if seg_id is None and osm_id is not None:
+                seg_id = way_to_seg.get(int(osm_id))
 
             length_m = float(data.get("length", 0.0))
             speed_kph = float(data.get("speed_kph", 20.0))
@@ -78,13 +81,15 @@ class RoadGraph:
             highway = data.get("highway")
             if isinstance(highway, list):
                 highway = highway[0] if highway else ""
-            oneway = bool(data.get("oneway", False))
+            oneway = str(data.get("oneway", False)).lower() in ("true", "1", "yes")
             geom = data.get("geometry")
             geom_json = None
             if geom is not None:
                 try:
+                    from shapely import wkt
                     from shapely.geometry import mapping as shp_mapping
-                    geom_json = json.dumps(shp_mapping(geom))
+                    shp_geom = wkt.loads(geom) if isinstance(geom, str) else geom
+                    geom_json = json.dumps(shp_mapping(shp_geom))
                 except Exception:
                     geom_json = None
 
