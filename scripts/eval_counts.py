@@ -19,6 +19,10 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from civiceye import create_app  # noqa: E402
 from civiceye.extensions import db  # noqa: E402
 from civiceye.models import TrafficCount, TrafficJob  # noqa: E402
