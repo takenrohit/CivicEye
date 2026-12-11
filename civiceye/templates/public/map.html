@@ -4,7 +4,7 @@
 
 {% block head %}
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
-      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR91Ys=" crossorigin="anonymous"/>
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous"/>
 <style>
   #map { height: 60vh; width: 100%; border: 1px solid #ddd; border-radius: 6px; margin-bottom: 1rem; }
   .report-popup { max-width: 260px; font-size: 0.9rem; }
@@ -100,6 +100,8 @@
     </div>
   </div>
 </div>
+
+{% endblock %}
 
 {% block scripts %}
 <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"

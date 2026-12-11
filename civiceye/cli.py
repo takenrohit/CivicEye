@@ -13,8 +13,9 @@ from PIL import Image, ImageDraw
 from .blueprints.auth import EMAIL_RE, validate_password
 from .categories import CATEGORIES
 from .extensions import db
+from .services.complaint_routing import sync_complaint
 from .models import (Assignment, Attachment, AuditEvent, CategoryDepartment, Complaint, Department, Feedback,
-                     Notification,
+                     Notification, RoadReport,
                      ReopenRequest, Role, StatusEvent, User, utcnow)
 
 DEFAULT_DEPARTMENTS = {
@@ -126,6 +127,7 @@ def register(app):
         }
         cats = list(CATEGORIES)
         mapping = {m.category: m.department_id for m in CategoryDepartment.query.all()}
+        road_points = _road_points(center_lat, center_lon, 1000)  # empty if build-graph has not run
         for n in range(count):
             cat = rng.choices(cats, weights=[4, 4, 2, 2, 1])[0]
             created = utcnow() - timedelta(days=rng.uniform(0, 40), hours=rng.uniform(0, 23))
@@ -169,9 +171,15 @@ def register(app):
                 db.session.add(StatusEvent(complaint_id=c.id, actor_id=reviewer.id, from_status=prev, to_status=st,
                                            public_note=note, created_at=t))
                 c.status = prev = st
+            if road_points and cat in ("pothole", "waterlogging"):
+                # Put road issues on an actual road (within ~3 m) so they can affect demo routes.
+                lat, lon = rng.choice(road_points)
+                c.latitude, c.longitude = lat + rng.uniform(-2e-5, 2e-5), lon + rng.uniform(-2e-5, 2e-5)
+            sync_complaint(c)
         db.session.add(AuditEvent(action="cli.seed_demo", details={"count": count, "seed": seed}))
         db.session.commit()
-        click.echo(f"Added {count} DEMO complaints.")
+        click.echo(f"Added {count} DEMO complaints." + ("" if road_points else
+                   " Road graph not built, so demo potholes are not placed on roads (run build-graph first)."))
         click.echo("Demo credentials, regenerated on every run (local demo only; never reuse in a deployment):")
         for e, role, p in creds:
             click.echo(f"  {role:<9} {e}  {p}")
@@ -193,6 +201,8 @@ def register(app):
                     pass
             Notification.query.filter_by(complaint_id=c.id).delete()
             Assignment.query.filter_by(complaint_id=c.id).delete()
+            for rr in RoadReport.query.filter_by(complaint_id=c.id).all():
+                db.session.delete(rr)  # ORM delete so its confirmations/links cascade
             ReopenRequest.query.filter_by(complaint_id=c.id).delete()
             db.session.delete(c)
         db.session.flush()
@@ -234,6 +244,19 @@ def register(app):
         from scripts.build_graph import build_graph as _build_graph
         _build_graph(lat=float(lat), lon=float(lon), dist=int(dist), demo=demo)
 
+    @app.cli.command("sync-routing")
+    def sync_routing():
+        """Re-link every complaint to the route planner (run after build-graph or after changing data)."""
+        from .services.segments import refresh_segment_index
+        refresh_segment_index()
+        active = 0
+        for c in Complaint.query.all():
+            r = sync_complaint(c)
+            if r is not None and r.status == "active" and r.segment_id is not None:
+                active += 1
+        db.session.commit()
+        click.echo(f"Synced complaints with routing: {active} confirmed pothole/waterlogging reports affect routes.")
+
     @app.cli.command("expire-reports")
     def expire_reports():
         """Mark expired road reports as 'expired' (computed on read, but tidies stored status)."""
@@ -274,6 +297,25 @@ def register(app):
             click.echo(f"Results written to {out}")
         finally:
             app_ctx.pop()
+
+
+def _road_points(lat, lon, radius_m):
+    """Midpoints of mapped road segments within radius_m (for placing demo road issues)."""
+    import json as _json
+    from .models import RoadSegment
+    from .services.geo import haversine_m
+    pts = []
+    rows = db.session.query(RoadSegment.geometry_geojson).filter(RoadSegment.highway.in_(
+        ["residential", "tertiary", "secondary", "primary", "unclassified"])).all()
+    for (geom,) in rows:
+        try:
+            coords = _json.loads(geom)["coordinates"]
+        except (TypeError, ValueError, KeyError):
+            continue
+        mlon, mlat = coords[len(coords) // 2]
+        if haversine_m(lat, lon, mlat, mlon) <= radius_m:
+            pts.append((mlat, mlon))
+    return pts
 
 
 def _demo_image(upload_dir, cat, n) -> str:

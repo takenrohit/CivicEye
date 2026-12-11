@@ -50,25 +50,22 @@ class RoadGraph:
         from ...extensions import db
         from sqlalchemy import select
 
-        # Build a lookup: osm_way_id -> segment
-        rows = db.session.execute(select(RoadSegment)).scalars().all()
-        way_to_seg = {r.osm_way_id: r.id for r in rows if r.osm_way_id is not None}
+        # Segments are created one per graph edge (build_graph), so match on the edge's
+        # end nodes. Matching on OSM way id is wrong: one way has many edges.
+        rows = db.session.execute(select(RoadSegment.id, RoadSegment.u_node, RoadSegment.v_node)).all()
+        pair_to_seg: dict[tuple[int, int], int] = {}
+        for r in rows:
+            pair_to_seg.setdefault((int(r.u_node), int(r.v_node)), r.id)
+        self._edges = {}
+        self._node_coords = {}
+        for n, nd in self._graph.nodes(data=True):
+            try:
+                self._node_coords[int(n)] = (float(nd.get("y", nd.get("lat"))), float(nd.get("x", nd.get("lon"))))
+            except (TypeError, ValueError):
+                continue
 
         for u, v, k, data in self._graph.edges(keys=True, data=True):
-            osm_id = data.get("osmid")
-            if isinstance(osm_id, str):
-                # GraphML round-trip converts lists to strings like "[691997520, 173153088]"
-                try:
-                    parsed = json.loads(osm_id)
-                    if isinstance(parsed, list) and parsed:
-                        osm_id = parsed[0]
-                    else:
-                        osm_id = int(parsed) if str(parsed).isdigit() else None
-                except (ValueError, TypeError):
-                    osm_id = None
-            elif isinstance(osm_id, list):
-                osm_id = osm_id[0] if osm_id else None
-            seg_id = way_to_seg.get(int(osm_id)) if osm_id is not None else None
+            seg_id = pair_to_seg.get((int(u), int(v)))
 
             length_m = float(data.get("length", 0.0))
             speed_kph = float(data.get("speed_kph", 20.0))
@@ -78,12 +75,15 @@ class RoadGraph:
             highway = data.get("highway")
             if isinstance(highway, list):
                 highway = highway[0] if highway else ""
-            oneway = bool(data.get("oneway", False))
+            oneway = str(data.get("oneway", False)).lower() in ("true", "1", "yes")
             geom = data.get("geometry")
             geom_json = None
             if geom is not None:
                 try:
+                    from shapely import wkt
                     from shapely.geometry import mapping as shp_mapping
+                    if isinstance(geom, str):
+                        geom = wkt.loads(geom)  # GraphML stores geometry as WKT text
                     geom_json = json.dumps(shp_mapping(geom))
                 except Exception:
                     geom_json = None
@@ -100,6 +100,36 @@ class RoadGraph:
 
     def edge(self, u: int, v: int, key: int = 0) -> Optional[EdgeInfo]:
         return self._edges.get((int(u), int(v), int(key)))
+
+    def node_latlon(self, n: int) -> Optional[tuple[float, float]]:
+        return self._node_coords.get(int(n))
+
+    def edge_latlons(self, u: int, v: int, key: int = 0) -> list[list[float]]:
+        """[lat, lon] points along an edge, oriented from u to v (road curves included)."""
+        a, b = self.node_latlon(u), self.node_latlon(v)
+        e = self.edge(u, v, key)
+        pts: list[list[float]] = []
+        if e is not None and e.geometry_geojson:
+            try:
+                coords = json.loads(e.geometry_geojson).get("coordinates", [])
+                pts = [[float(c[1]), float(c[0])] for c in coords]
+            except (ValueError, TypeError, IndexError):
+                pts = []
+        if not pts:
+            return [list(p) for p in (a, b) if p is not None]
+        if a is not None:
+            d0 = (pts[0][0] - a[0]) ** 2 + (pts[0][1] - a[1]) ** 2
+            d1 = (pts[-1][0] - a[0]) ** 2 + (pts[-1][1] - a[1]) ** 2
+            if d1 < d0:
+                pts.reverse()
+        return pts
+
+    def path_latlons(self, edges) -> list[list[float]]:
+        out: list[list[float]] = []
+        for u, v, k in edges:
+            pts = self.edge_latlons(u, v, k)
+            out.extend(pts[1:] if out else pts)
+        return [[round(p[0], 6), round(p[1], 6)] for p in out]
 
     def edges(self):
         return self._edges.values()

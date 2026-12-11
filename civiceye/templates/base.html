@@ -45,6 +45,14 @@
           </li>
           {% endif %}
         {% endif %}
+        <li class="nav-item"><a class="nav-link fw-semibold" href="{{ url_for('map.navigate') }}">Route planner</a></li>
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('map.index') }}">Road map</a></li>
+        {% if current_user.is_authenticated %}
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('reports.index') }}">Quick road report</a></li>
+        {% endif %}
+        {% if current_user.is_authenticated and current_user.is_staff %}
+        <li class="nav-item"><a class="nav-link" href="{{ url_for('traffic.index') }}">Traffic video</a></li>
+        {% endif %}
         <li class="nav-item"><a class="nav-link" href="{{ url_for('public.guidance') }}">Guidance</a></li>
         <li class="nav-item"><a class="nav-link" href="{{ url_for('public.privacy') }}">Privacy</a></li>
       </ul>

@@ -56,7 +56,8 @@ def create_app(config_object=None) -> Flask:
     if graph_path.exists():
         from .services.routing.graph import load_road_graph
         try:
-            load_road_graph(str(graph_path))
+            with app.app_context():  # attaching segments queries the database
+                load_road_graph(str(graph_path))
             app.logger.info(f"Road graph loaded: {graph_path}")
         except Exception as exc:  # pragma: no cover - runtime
             app.logger.warning(f"Failed to load road graph: {exc}")

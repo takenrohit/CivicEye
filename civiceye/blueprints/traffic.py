@@ -256,16 +256,18 @@ def process_job(job_id):
     err = _staff_required()
     if err:
         return err
-    from ..traffic.worker import run_once
-    from ..traffic.detector import YoloDetector, FakeDetector
     app = current_app._get_current_object()
-    # Use fake detector if YOLO unavailable
+    # Never fall back to the fake detector here: its fixed detections would be stored
+    # as real traffic observations and change routes. Fail visibly instead.
     try:
+        from ..traffic.detector import YoloDetector
+        from ..traffic.worker import run_once
         detector = YoloDetector(model_name="yolov8n")
-        if not detector.available:
-            detector = FakeDetector(model_name="fake")
-    except Exception:
-        detector = FakeDetector(model_name="fake")
+    except Exception as exc:  # e.g. opencv/ultralytics not installed
+        return jsonify({"error": f"Vehicle detector unavailable: {exc}"}), 503
+    if not detector.available:
+        return jsonify({"error": "Vehicle detector unavailable (install ultralytics and opencv): "
+                                 f"{detector.init_error}"}), 503
     n = run_once(app, detector)
     return jsonify({"processed": n})
 
