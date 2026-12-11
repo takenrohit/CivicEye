@@ -67,7 +67,7 @@
   </div>
 </div>
 
-<div id="add-vp-form" style="display:none;" class="card mt-3">
+<div id="add-vp-form" style="display:none;" class="card mt-3 mb-4">
   <div class="card-body">
     <form id="vp-form">
       <div class="row g-3">
@@ -83,17 +83,73 @@
           <label class="form-label">Longitude</label>
           <input type="number" step="any" class="form-control" name="longitude" required>
         </div>
-        <div class="col-md-2">
+        <div class="col-md-2 d-flex align-items-end">
           <button type="button" class="btn btn-outline-primary w-100" onclick="saveViewpoint()">Save</button>
         </div>
       </div>
     </form>
   </div>
 </div>
+
+<div class="card mt-3">
+  <div class="card-header"><h5 class="mb-0">Counting Jobs &amp; Results</h5></div>
+  <div class="card-body p-0">
+    {% if jobs %}
+      <div class="table-responsive">
+        <table class="table table-sm mb-0 align-middle">
+          <thead>
+            <tr>
+              <th>Job</th><th>Viewpoint</th><th>Period</th><th>Model</th><th>Status</th><th>Counts / Observation</th><th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for j in jobs %}
+            <tr>
+              <td>#{{ j.id }}</td>
+              <td>{{ j.upload.viewpoint.name if j.upload and j.upload.viewpoint else '—' }}</td>
+              <td>{{ j.upload.period if j.upload else '—' }}</td>
+              <td><code>{{ j.model_name }}</code></td>
+              <td>
+                <span class="badge bg-{{ 'success' if j.status=='done' else 'danger' if j.status=='failed' else 'warning text-dark' if j.status=='running' else 'secondary' }}">
+                  {{ j.status }}
+                </span>
+                {% if j.error %}<div class="small text-danger">{{ j.error }}</div>{% endif %}
+              </td>
+              <td class="small">
+                {% if j.counts %}
+                  {% for c in j.counts %}
+                    <div>Car: {{ c.per_class.get('car', 0) }}, Moto: {{ c.per_class.get('motorcycle', 0) }},
+                         Auto: {{ c.per_class.get('auto', 0) }}, Bus: {{ c.per_class.get('bus', 0) }},
+                         Truck: {{ c.per_class.get('truck', 0) }} · <strong>PCU: {{ '%.1f'|format(c.pcu) }}</strong></div>
+                  {% endfor %}
+                {% else %}
+                  <span class="text-muted">Not processed yet</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if j.status in ('queued', 'failed') %}
+                  <button type="button" class="btn btn-sm btn-outline-primary" onclick="processJob({{ j.id }})">Run YOLO</button>
+                {% else %}
+                  <button type="button" class="btn btn-sm btn-outline-secondary" onclick="viewJob({{ j.id }})">Details</button>
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="text-center py-3 text-muted">No counting jobs yet. Upload a traffic clip above.</div>
+    {% endif %}
+  </div>
+</div>
+<div id="job-details" class="mt-3"></div>
 {% endblock %}
 
 {% block scripts %}
 <script>
+  const CSRF_TOKEN = "{{ csrf_token() }}";
+
   function addViewpoint() {
     const f = document.getElementById('add-vp-form');
     f.style.display = f.style.display === 'none' ? 'block' : 'none';
@@ -104,7 +160,10 @@
     const data = Object.fromEntries(fd.entries());
     fetch('/staff/traffic/viewpoints', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRFToken': CSRF_TOKEN,
+      },
       body: JSON.stringify({
         name: data.name,
         latitude: parseFloat(data.latitude),
@@ -115,6 +174,43 @@
       if (d.id) location.reload();
       else alert('Failed: ' + JSON.stringify(d));
     });
+  }
+
+  document.getElementById('upload-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const resp = await fetch('/staff/traffic/uploads', {
+      method: 'POST',
+      headers: { 'X-CSRFToken': CSRF_TOKEN },
+      body: fd,
+    });
+    const d = await resp.json();
+    if (resp.ok) {
+      location.reload();
+    } else {
+      alert('Upload failed: ' + (d.error || resp.status));
+    }
+  });
+
+  async function processJob(jobId) {
+    const resp = await fetch(`/staff/traffic/jobs/${jobId}/process`, {
+      method: 'POST',
+      headers: { 'X-CSRFToken': CSRF_TOKEN },
+    });
+    const d = await resp.json();
+    if (resp.ok && d.status === 'done') {
+      location.reload();
+    } else {
+      alert('Job error: ' + (d.error || JSON.stringify(d)));
+      location.reload();
+    }
+  }
+
+  async function viewJob(jobId) {
+    const resp = await fetch(`/staff/traffic/jobs/${jobId}`);
+    const d = await resp.json();
+    document.getElementById('job-details').innerHTML =
+      `<pre class="card card-body small bg-light">${JSON.stringify(d, null, 2)}</pre>`;
   }
 </script>
 {% endblock %}

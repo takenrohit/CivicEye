@@ -74,13 +74,62 @@ class CountingPipeline:
         results: list[WindowResult] = []
         frame_idx = 0
         window_start_s = 0.0
-
-        # Accumulator for current window
-        window_counts: dict[str, int] = {c: 0 for c in ("car", "motorcycle", "bus", "truck", "auto")}
-        window_pcu = 0.0
-        window_stopped = 0.0
         window_frames = 0
         last_counter_result: Optional[CountingResult] = None
+        prev_line_counts: dict[str, int] = {c: 0 for c in ("car", "motorcycle", "bus", "truck", "auto")}
+        prev_line_pcu = 0.0
+        # Accumulators when no counting line is provided
+        seen_track_cls: dict[int, str] = {}
+        track_positions: dict[int, list[tuple[float, float]]] = {}
+
+        def _emit_window(end_s: float) -> None:
+            nonlocal window_start_s, window_frames, last_counter_result, prev_line_counts, prev_line_pcu
+            nonlocal seen_track_cls, track_positions
+            actual_len = max(end_s - window_start_s, 1.0 / max(fps, 1.0))
+            if counter is not None and last_counter_result is not None:
+                delta_counts = {
+                    c: max(0, last_counter_result.per_class.get(c, 0) - prev_line_counts.get(c, 0))
+                    for c in ("car", "motorcycle", "bus", "truck", "auto")
+                }
+                delta_pcu = max(0.0, last_counter_result.pcu - prev_line_pcu)
+                results.append(WindowResult(
+                    window_start_s=window_start_s,
+                    window_len_s=min(self.config.window_len_s, actual_len),
+                    per_class=delta_counts,
+                    pcu=delta_pcu,
+                    stopped_ratio=last_counter_result.stopped_ratio,
+                    track_ids_seen=last_counter_result.track_ids_seen,
+                ))
+                prev_line_counts = dict(last_counter_result.per_class)
+                prev_line_pcu = last_counter_result.pcu
+            else:
+                per_class = {c: 0 for c in ("car", "motorcycle", "bus", "truck", "auto")}
+                for cls in seen_track_cls.values():
+                    per_class[cls] = per_class.get(cls, 0) + 1
+                total_pcu = sum(PCU_WEIGHTS.get(c, 1.0) * n for c, n in per_class.items())
+                stopped_tracks = 0
+                for pts in track_positions.values():
+                    if len(pts) >= 2:
+                        step_dists = [
+                            ((pts[i][0] - pts[i - 1][0]) ** 2 + (pts[i][1] - pts[i - 1][1]) ** 2) ** 0.5
+                            for i in range(1, len(pts))
+                        ]
+                        if sum(1 for d in step_dists if d < self.config.stopped_threshold_px) > len(step_dists) / 2:
+                            stopped_tracks += 1
+                stopped_ratio = stopped_tracks / len(track_positions) if track_positions else 0.0
+                results.append(WindowResult(
+                    window_start_s=window_start_s,
+                    window_len_s=min(self.config.window_len_s, actual_len),
+                    per_class=per_class,
+                    pcu=total_pcu,
+                    stopped_ratio=round(stopped_ratio, 3),
+                    track_ids_seen=len(seen_track_cls),
+                ))
+                seen_track_cls = {}
+                track_positions = {}
+            window_start_s = end_s
+            window_frames = 0
+            last_counter_result = None
 
         while True:
             ret, frame = cap.read()
@@ -92,7 +141,7 @@ class CountingPipeline:
                 continue
 
             # Apply ROI mask
-            if roi_polygon is not None:
+            if roi_polygon is not None and len(roi_polygon) >= 3:
                 if roi_mask is None:
                     h, w = frame.shape[:2]
                     roi_mask = np.zeros((h, w), dtype=np.uint8)
@@ -101,13 +150,10 @@ class CountingPipeline:
                 frame = cv2.bitwise_and(frame, frame, mask=roi_mask)
 
             # Detect
-            try:
-                detections = self.detector.detect(frame)
-            except Exception:
-                detections = []
+            detections = self.detector.detect(frame)
 
             # Convert to centroids
-            centroids = [( (d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2 ) for d in detections]
+            centroids = [((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2) for d in detections]
             det_classes = {i: d.cls for i, d in enumerate(detections)}
 
             # Track
@@ -123,59 +169,30 @@ class CountingPipeline:
                         best_d = d
                         best_cls = det_classes[i]
                 track_cls[tid] = best_cls
+                seen_track_cls[tid] = best_cls
+                track_positions.setdefault(tid, []).append((tcx, tcy))
+
+            window_frames += 1
 
             # Count
             if counter is not None:
-                result = counter.update(tracks, track_cls, frame_idx,
-                                        self.config.stopped_threshold_px)
-                last_counter_result = result
-            else:
-                # No line: just accumulate PCU from current tracks
-                pcu = sum(PCU_WEIGHTS.get(track_cls.get(tid, "car"), 1.0) for tid in tracks)
-                window_pcu += pcu
-                window_frames += 1
+                last_counter_result = counter.update(
+                    tracks, track_cls, frame_idx, self.config.stopped_threshold_px
+                )
 
             # Emit window result every window_len_s seconds
             now_s = frame_idx / fps
             if now_s - window_start_s >= self.config.window_len_s:
-                if counter is not None and last_counter_result is not None:
-                    results.append(WindowResult(
-                        window_start_s=window_start_s,
-                        window_len_s=self.config.window_len_s,
-                        per_class=dict(last_counter_result.per_class),
-                        pcu=last_counter_result.pcu,
-                        stopped_ratio=last_counter_result.stopped_ratio,
-                        track_ids_seen=last_counter_result.track_ids_seen,
-                    ))
-                else:
-                    results.append(WindowResult(
-                        window_start_s=window_start_s,
-                        window_len_s=self.config.window_len_s,
-                        per_class=dict(window_counts),
-                        pcu=window_pcu / max(window_frames, 1),
-                        stopped_ratio=0.0,
-                        track_ids_seen=len(tracks),
-                    ))
-                window_start_s = now_s
-                window_counts = {c: 0 for c in window_counts}
-                window_pcu = 0.0
-                window_frames = 0
-                last_counter_result = None
+                _emit_window(now_s)
 
             frame_idx += 1
 
         cap.release()
 
-        # Flush remaining partial window
-        if counter is not None and last_counter_result is not None:
-            results.append(WindowResult(
-                window_start_s=window_start_s,
-                window_len_s=min(self.config.window_len_s, total_frames / fps - window_start_s),
-                per_class=dict(last_counter_result.per_class),
-                pcu=last_counter_result.pcu,
-                stopped_ratio=last_counter_result.stopped_ratio,
-                track_ids_seen=last_counter_result.track_ids_seen,
-            ))
+        # Flush remaining partial window if any sampled frames were processed
+        if window_frames > 0:
+            end_s = max(total_frames / fps, window_start_s + 1.0 / max(fps, 1.0))
+            _emit_window(end_s)
 
         return results
 
