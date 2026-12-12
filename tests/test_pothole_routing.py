@@ -192,6 +192,42 @@ def test_far_from_road_does_not_affect_routing(app, citizen):
     assert not routing_state(c)["active"]
 
 
+def test_quick_report_form_submits(app, client, citizen):
+    _segments()
+    login(client, citizen.email)
+    page = client.get("/reports/").get_data(as_text=True)
+    assert 'name="csrf_token"' in page and 'name="location"' in page
+    r = client.post("/reports/", data={"type": "pothole", "location": f"{A[0] + 0.00005}, {A[1] + 0.00005}",
+                                       "description": "Big pothole"}, follow_redirects=True)
+    assert b"Report submitted" in r.data
+    rr = RoadReport.query.one()
+    assert rr.segment_id is not None and not rr.verified
+    client.post("/reports/", data={"type": "pothole", "location": f"{A[0] + 0.02}, {A[1]}"})  # ~2 km from roads
+    far = RoadReport.query.order_by(RoadReport.id.desc()).first()
+    assert far.segment_id is None
+    r = client.post("/reports/", data={"type": "pothole", "location": "not a place"}, follow_redirects=True)
+    assert b"Set the location" in r.data
+
+
+def test_quick_report_form_requires_csrf(tmp_path):
+    from civiceye import create_app
+    from civiceye.config import TestConfig
+
+    class Cfg(TestConfig):
+        WTF_CSRF_ENABLED = True
+        UPLOAD_DIR = str(tmp_path)
+    app = create_app(Cfg)
+    with app.app_context():
+        db.create_all()
+        u = make_user("csrf.user@example.com")
+        c = app.test_client()
+        with c.session_transaction() as s:
+            s["_user_id"] = str(u.id)
+            s["_fresh"] = True
+        assert c.post("/reports/", data={"type": "pothole", "location": "12.9, 77.5"}).status_code == 400
+        db.drop_all()
+
+
 def test_traffic_processing_refuses_fake_fallback(app, client):
     staff = make_user("traffic.staff@example.com", role="reviewer")
     login(client, staff.email)

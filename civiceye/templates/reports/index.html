@@ -1,65 +1,58 @@
 {% extends "base.html" %}
-
-{% block title %}Road Reports{% endblock %}
-
+{% from "_macros.html" import csrf with context %}
+{% block title %}Quick road report{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+{% endblock %}
 {% block content %}
-<div class="row mb-4">
-  <div class="col-12">
-    <h2>Road-Condition Reports</h2>
-    <p class="text-muted small">Submit an instant road-condition report. It appears on the public map for other users and
-       expires automatically based on its type. Not a formal complaint — use "Escalate" to route it to a reviewer.</p>
-  </div>
-</div>
+<h1 class="h3">Quick road report</h1>
+<p class="small text-muted">An instant report without a photo (for example heavy traffic or a blocked lane). It appears on the map,
+  expires automatically, and counts at half weight in routing until another user confirms it.
+  For a pothole with a photo, use <a href="{{ url_for('citizen.new_complaint') }}">Report an issue</a> instead: once a reviewer
+  confirms it, routes avoid it at full weight.</p>
 
-<div class="row mb-4">
-  <div class="col-md-6 col-lg-4">
-    <div class="card">
-      <div class="card-header"><h5 class="mb-0">Submit a report</h5></div>
-      <div class="card-body">
-        <form method="post" id="report-form">
-          <div class="mb-3">
-            <label class="form-label">Type</label>
-            <select class="form-select" name="type" required>
-              {% for t in report_types %}
-                <option value="{{ t }}">{{ t.replace('_', ' ') | title }}</option>
-              {% endfor %}
-            </select>
-            <div class="form-text small">Expires: {% if t == 'heavy_traffic' %}45 min{% elif t == 'blocked_lane' %}3 h{% elif t == 'full_block' %}2 h{% elif t == 'waterlogging' %}6 h{% elif t == 'road_work' %}7 d{% else %}30 d{% endif %}</div>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Location</label>
-            <input type="text" class="form-control" id="report-location" name="latitude" placeholder="latitude, longitude" required>
-            <button type="button" class="btn btn-sm btn-outline-secondary mt-2" id="use-location">Use my location</button>
-          </div>
-          <div class="mb-3">
-            <label class="form-label">Description</label>
-            <textarea class="form-control" name="description" rows="3" placeholder="What do you see?"></textarea>
-          </div>
-          <button type="submit" class="btn btn-primary">Submit report</button>
-        </form>
-      </div>
-    </div>
+<div class="row g-4">
+  <div class="col-lg-5">
+    <form method="post" id="report-form" class="card card-body" novalidate>
+      {{ csrf() }}
+      <label class="form-label" for="type">Type *</label>
+      <select class="form-select mb-1" id="type" name="type" required>
+        {% for t in report_types %}
+          <option value="{{ t }}" data-expires="{{ expires[t] }}">{{ t.replace('_', ' ') | title }}</option>
+        {% endfor %}
+      </select>
+      <div class="form-text mb-3" id="expires-text" aria-live="polite"></div>
+
+      <label class="form-label" for="report-location">Location * (click the map or use your location)</label>
+      <input type="text" class="form-control" id="report-location" name="location" placeholder="latitude, longitude"
+             value="{{ request.form.get('location', '') }}" required>
+      <button type="button" class="btn btn-sm btn-outline-secondary mt-2 mb-2" id="use-location">Use my location</button>
+      <div id="report-map" style="height:260px" class="rounded border mb-3" role="application" aria-label="Map: click to set the report location"
+           data-center-lat="{{ config.MAP_DEFAULT_CENTER[0] }}" data-center-lon="{{ config.MAP_DEFAULT_CENTER[1] }}"
+           data-tiles="{{ config.MAP_TILE_URL }}" data-attribution="{{ config.MAP_TILE_ATTRIBUTION }}"></div>
+
+      <label class="form-label" for="description">Description (optional)</label>
+      <textarea class="form-control mb-3" id="description" name="description" rows="2" maxlength="1000" placeholder="What do you see?"></textarea>
+      <button type="submit" class="btn btn-primary">Submit report</button>
+    </form>
   </div>
-  <div class="col-md-6 col-lg-8">
+  <div class="col-lg-7">
     <div class="card">
-      <div class="card-header"><h5 class="mb-0">Active reports</h5></div>
+      <div class="card-header"><h2 class="h6 mb-0">Active reports</h2></div>
       <div class="card-body p-0">
         {% if reports %}
           <div class="table-responsive">
             <table class="table table-sm mb-0">
-              <thead>
-                <tr>
-                  <th>Type</th><th>Location</th><th>Age</th><th>Status</th><th>Confirms</th><th>Dismissals</th>
-                </tr>
-              </thead>
+              <thead><tr><th scope="col">Type</th><th scope="col">Road</th><th scope="col">Reported</th><th scope="col">Source</th><th scope="col">Confirms / dismissals</th></tr></thead>
               <tbody>
                 {% for r in reports %}
                   <tr>
-                    <td><span class="badge bg-{{ 'danger' if r.type in ('heavy_traffic','full_block') else 'warning' if r.type=='blocked_lane' else 'info' if r.type=='waterlogging' else 'primary' if r.type=='pothole' else 'secondary' }}">{{ r.type.replace('_', ' ') | title }}</span></td>
-                    <td class="small">{{ '%.4f, %.4f'|format(r.latitude, r.longitude) }}</td>
+                    <td>{{ r.type.replace('_', ' ') | title }}{% if r.severity %} (risk {{ r.severity }}/5){% endif %}</td>
+                    <td class="small">{{ r.segment.name if r.segment else 'Not on a mapped road (does not affect routes)' }}</td>
                     <td class="small">{{ r.created_at | local }}</td>
-                    <td><span class="badge bg-{{ 'success' if r.status=='active' else 'secondary' }}">{{ r.status }}</span></td>
-                    <td>{{ r.confirm_count }}</td><td>{{ r.dismiss_count }}</td>
+                    <td class="small">{{ 'Reviewer-verified photo report' if r.verified else 'Quick report' }}</td>
+                    <td>{{ r.confirm_count }} / {{ r.dismiss_count }}</td>
                   </tr>
                 {% endfor %}
               </tbody>
@@ -72,23 +65,10 @@
     </div>
   </div>
 </div>
-
 {% endblock %}
 
 {% block scripts %}
-<script>
-  document.getElementById('use-location').addEventListener('click', () => {
-    if (!navigator.geolocation) {
-      alert('Geolocation not supported.');
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(pos => {
-      const lat = pos.coords.latitude.toFixed(6);
-      const lon = pos.coords.longitude.toFixed(6);
-      document.getElementById('report-location').value = lat + ', ' + lon;
-    }, err => {
-      alert('Could not get location: ' + err.message);
-    });
-  });
-</script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script src="{{ url_for('static', filename='js/quick_report.js') }}"></script>
 {% endblock %}
