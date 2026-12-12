@@ -179,8 +179,9 @@ def create_report():
         return jsonify({"error": "invalid coordinates"}), 400
     lat, lon = float(lat), float(lon)
 
+    from ..services.complaint_routing import MAX_SNAP_M
     snap = snap_to_segment(lat, lon)
-    segment_id = snap.id if snap else None
+    segment_id = snap.id if snap is not None and snap.distance_m <= MAX_SNAP_M else None
 
     report = RoadReport(
         reporter_id=current_user.id,
