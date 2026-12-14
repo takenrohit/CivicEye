@@ -31,7 +31,8 @@ class Config:
     UPLOAD_DIR = os.environ.get("CIVICEYE_UPLOAD_DIR", str(BASE_DIR / "instance" / "uploads"))
     # Phone photos are often 5-15 MB (12-108 MP). JPEGs are decoded at reduced
     # scale and every stored image is downscaled to STORE_MAX_SIDE on its long side.
-    MAX_CONTENT_LENGTH = _int("CIVICEYE_MAX_REQUEST_MB", 90) * 1024 * 1024
+    # Request limit also bounds traffic video uploads (TRAFFIC_MAX_VIDEO_MB).
+    MAX_CONTENT_LENGTH = _int("CIVICEYE_MAX_REQUEST_MB", 210) * 1024 * 1024
     MAX_IMAGE_BYTES = _int("CIVICEYE_MAX_IMAGE_MB", 20) * 1024 * 1024
     MAX_IMAGE_PIXELS = 200_000_000  # header check (decompression-bomb guard)
     MAX_NON_JPEG_PIXELS = 50_000_000  # PNG/WebP cannot be decoded at reduced scale
@@ -86,6 +87,11 @@ class Config:
     PRIORITY_AGE_CAP_DAYS = _int("CIVICEYE_PRIORITY_AGE_CAP_DAYS", 30)
     PRIORITY_CORROBORATION_CAP = _int("CIVICEYE_PRIORITY_CORROBORATION_CAP", 4)
     PRIORITY_BANDS = [(0.70, "High"), (0.40, "Medium"), (0.0, "Low")]
+
+    # Traffic video -> congestion (recorded clips from a fixed camera, not live traffic)
+    TRAFFIC_MAX_VIDEO_MB = _int("CIVICEYE_TRAFFIC_MAX_VIDEO_MB", 200)
+    TRAFFIC_MAX_DURATION_S = _int("CIVICEYE_TRAFFIC_MAX_DURATION_S", 300)
+    TRAFFIC_COVERAGE_M = _int("CIVICEYE_TRAFFIC_COVERAGE_M", 150)  # same named road within this distance
 
     # Optional image model weights. Empty = image AI unavailable (honest state).
     IMAGE_MODEL_WEIGHTS = os.environ.get("CIVICEYE_IMAGE_WEIGHTS", "")
