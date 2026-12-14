@@ -58,8 +58,14 @@ class YoloDetector:
 
     def _load(self) -> None:
         try:
+            from pathlib import Path
             from ultralytics import YOLO  # type: ignore
-            self._model = YOLO(f"{self._model_name}.pt")
+
+            model_ref = f"{self._model_name}.pt" if not self._model_name.endswith(".pt") else self._model_name
+            weights_candidate = Path("weights") / model_ref
+            if not Path(model_ref).exists() and weights_candidate.exists():
+                model_ref = str(weights_candidate)
+            self._model = YOLO(model_ref)
             self._available = True
         except Exception as exc:  # pragma: no cover - environment dependent
             self._available = False

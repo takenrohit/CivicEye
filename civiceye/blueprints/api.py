@@ -65,19 +65,29 @@ def segments():
     apply_expiry_on_read()
     from ..models import RoadSegment, TrafficObservation
     from sqlalchemy import select
+    import json as _json
 
     is_demo = current_user.is_demo if current_user.is_authenticated else False
     segments = db.session.scalars(
         select(RoadSegment).where(RoadSegment.is_demo == is_demo)
     ).all()
+    if is_demo and not segments:
+        segments = db.session.scalars(
+            select(RoadSegment).where(RoadSegment.is_demo.is_(False))
+        ).all()
+
+    obs_rows = db.session.execute(
+        select(TrafficObservation)
+        .where(TrafficObservation.source == "video", TrafficObservation.is_demo == is_demo)
+        .order_by(TrafficObservation.observed_at.asc())
+    ).scalars().all()
+    latest_by_seg: dict[int, TrafficObservation] = {}
+    for o in obs_rows:
+        latest_by_seg[o.segment_id] = o
+
     features = []
     for seg in segments:
-        latest = db.session.execute(
-            select(TrafficObservation)
-            .where(TrafficObservation.segment_id == seg.id)
-            .order_by(TrafficObservation.observed_at.desc())
-            .limit(1)
-        ).scalar_one_or_none()
+        latest = latest_by_seg.get(seg.id)
         props = {
             "id": seg.id,
             "name": seg.name,
@@ -94,7 +104,6 @@ def segments():
             props["observed_at"] = None
             props["period"] = None
         try:
-            import json as _json
             geom = _json.loads(seg.geometry_geojson) if seg.geometry_geojson else None
         except Exception:
             geom = None

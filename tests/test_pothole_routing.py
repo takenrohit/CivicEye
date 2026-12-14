@@ -228,7 +228,18 @@ def test_quick_report_form_requires_csrf(tmp_path):
         db.drop_all()
 
 
-def test_traffic_processing_refuses_fake_fallback(app, client):
+def test_traffic_processing_refuses_fake_fallback(app, client, monkeypatch):
+    from civiceye.traffic import detector as det_mod
+
+    class _UnavailableYolo:
+        available = False
+        init_error = "weights not installed"
+        model_name = "yolov8n"
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(det_mod, "YoloDetector", _UnavailableYolo)
     staff = make_user("traffic.staff@example.com", role="reviewer")
     login(client, staff.email)
     r = client.post("/staff/traffic/jobs/1/process")

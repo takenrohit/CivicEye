@@ -50,10 +50,10 @@ def create_app(config_object=None) -> Flask:
     app.register_blueprint(reports.bp)
     app.register_blueprint(traffic.bp)
 
-    # Load road graph for Phase 4 routing (if present)
+    # Load road graph for Phase 4 routing (if present and not under unit tests)
     from pathlib import Path
     graph_path = Path(app.instance_path) / "graph" / "study_area.graphml"
-    if graph_path.exists():
+    if not app.config.get("TESTING") and graph_path.exists():
         from .services.routing.graph import load_road_graph
         try:
             with app.app_context():  # attaching segments queries the database

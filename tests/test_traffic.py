@@ -217,3 +217,155 @@ class TestTrafficModels:
             _db.session.commit()
             assert tc.id is not None
             assert tc.per_class["car"] == 5
+
+
+class TestOpenCvYoloCongestionPipeline:
+    def test_worker_classify_thresholds(self):
+        from civiceye.traffic.worker import _classify
+        th = {"low_max": 20.0, "high_min": 60.0, "stopped_high": 0.5}
+        assert _classify(10.0, 0.1, th) == "low"
+        assert _classify(35.0, 0.1, th) == "medium"
+        assert _classify(70.0, 0.1, th) == "high"
+        assert _classify(5.0, 0.6, th) == "high"
+
+    def test_create_viewpoint_handles_null_direction_and_autosnaps(self, app, client):
+        from civiceye.services.segments import refresh_segment_index
+        _make_user(app, "staff_snap@example.com")
+        seg_id = _make_segment(app)
+        with app.app_context():
+            refresh_segment_index()
+        login(client, "staff_snap@example.com")
+        resp = client.post("/staff/traffic/viewpoints", json={
+            "name": "Auto Snap Gate",
+            "latitude": 12.9081,
+            "longitude": 77.5665,
+            "direction_label": None,
+        })
+        assert resp.status_code == 201
+        vp_id = resp.get_json()["id"]
+        with app.app_context():
+            vp = _db.session.get(Viewpoint, vp_id)
+            assert vp.segment_id == seg_id
+
+    def test_worker_run_once_saves_counts_preview_and_fake_source(self, app, client):
+        import os
+        import cv2
+        import numpy as np
+        from civiceye.traffic.worker import run_once
+
+        user_id = _make_user(app, "worker_pipe@example.com")
+        seg_id = _make_segment(app)
+
+        with app.app_context():
+            upload_dir = app.config["UPLOAD_DIR"]
+            os.makedirs(upload_dir, exist_ok=True)
+            vid_name = "worker_pipe.mp4"
+            vid_path = os.path.join(upload_dir, vid_name)
+            writer = cv2.VideoWriter(vid_path, cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (320, 240))
+            for _ in range(10):
+                writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
+            writer.release()
+
+            vp = Viewpoint(
+                name="Worker VP", segment_id=seg_id, latitude=12.9081, longitude=77.5665,
+                is_demo=False,
+            )
+            _db.session.add(vp)
+            _db.session.flush()
+            up = TrafficUpload(
+                viewpoint_id=vp.id, stored_name=vid_name, recorded_at=utcnow(),
+                period="peak", uploaded_by_id=user_id, is_demo=False,
+            )
+            _db.session.add(up)
+            _db.session.flush()
+            job = TrafficJob(
+                upload_id=up.id, status="queued", model_name="fake",
+                conf_threshold=0.25, frame_stride=2,
+            )
+            _db.session.add(job)
+            _db.session.commit()
+            job_id = job.id
+
+        n = run_once(app, FakeDetector(), job_id=job_id)
+        assert n == 1
+        with app.app_context():
+            j = _db.session.get(TrafficJob, job_id)
+            assert j.status == "done"
+            counts = _db.session.execute(_db.select(TrafficCount).where(TrafficCount.job_id == job_id)).scalars().all()
+            obs = _db.session.execute(_db.select(TrafficObservation).where(TrafficObservation.job_id == job_id)).scalars().all()
+            assert len(counts) == 1
+            assert counts[0].per_class["car"] >= 1
+            assert len(obs) == 1
+            assert obs[0].source == "fake_test"
+
+        login(client, "worker_pipe@example.com")
+        prev_resp = client.get(f"/staff/traffic/jobs/{job_id}/preview")
+        assert prev_resp.status_code == 200
+        assert prev_resp.mimetype == "image/jpeg"
+
+    def test_yolo_opencv_pipeline_end_to_end_real_weights(self, app, tmp_path):
+        import os
+        import glob
+        import cv2
+        import ultralytics
+        from civiceye.traffic.detector import YoloDetector
+        from civiceye.traffic.worker import run_once
+
+        if not (os.path.exists("weights/yolov8n.pt") or os.path.exists("yolov8n.pt")):
+            pytest.skip("yolov8n.pt weights not present locally")
+
+        bus_imgs = glob.glob(os.path.join(os.path.dirname(ultralytics.__file__), "**", "bus.jpg"), recursive=True)
+        if not bus_imgs:
+            pytest.skip("ultralytics sample bus.jpg not found")
+
+        det = YoloDetector("yolov8n")
+        assert det.available is True
+
+        user_id = _make_user(app, "yolo_e2e@example.com")
+        seg_id = _make_segment(app)
+        img = cv2.imread(bus_imgs[0])
+        h, w = img.shape[:2]
+
+        with app.app_context():
+            upload_dir = app.config["UPLOAD_DIR"]
+            os.makedirs(upload_dir, exist_ok=True)
+            vid_name = "yolo_bus.mp4"
+            vid_path = os.path.join(upload_dir, vid_name)
+            writer = cv2.VideoWriter(vid_path, cv2.VideoWriter_fourcc(*"mp4v"), 5.0, (w, h))
+            for _ in range(5):
+                writer.write(img)
+            writer.release()
+
+            vp = Viewpoint(
+                name="YOLO Bus VP", segment_id=seg_id, latitude=12.9081, longitude=77.5665,
+                is_demo=False,
+            )
+            _db.session.add(vp)
+            _db.session.flush()
+            up = TrafficUpload(
+                viewpoint_id=vp.id, stored_name=vid_name, recorded_at=utcnow(),
+                period="peak", uploaded_by_id=user_id, is_demo=False,
+            )
+            _db.session.add(up)
+            _db.session.flush()
+            job = TrafficJob(
+                upload_id=up.id, status="queued", model_name="yolov8n",
+                conf_threshold=0.25, frame_stride=2,
+            )
+            _db.session.add(job)
+            _db.session.commit()
+            job_id = job.id
+
+        n = run_once(app, det, job_id=job_id)
+        assert n == 1
+        with app.app_context():
+            j = _db.session.get(TrafficJob, job_id)
+            assert j.status == "done"
+            counts = _db.session.execute(_db.select(TrafficCount).where(TrafficCount.job_id == job_id)).scalars().all()
+            obs = _db.session.execute(_db.select(TrafficObservation).where(TrafficObservation.job_id == job_id)).scalars().all()
+            assert len(counts) == 1
+            assert counts[0].per_class["bus"] >= 1
+            assert counts[0].pcu >= 2.5
+            assert len(obs) == 1
+            assert obs[0].source == "video"
+            assert obs[0].level in ("low", "medium", "high")

@@ -6,7 +6,7 @@ import os
 import secrets
 from datetime import datetime, timezone
 
-from flask import Blueprint, current_app, jsonify, render_template, request, redirect, url_for, flash
+from flask import Blueprint, current_app, jsonify, render_template, request, redirect, url_for, flash, send_file
 from flask_login import login_required, current_user
 from werkzeug.utils import secure_filename
 
@@ -48,7 +48,29 @@ def index():
     viewpoints = db.session.execute(
         db.select(Viewpoint).order_by(Viewpoint.created_at.desc())
     ).scalars().all()
-    return render_template("staff/traffic/index.html", viewpoints=viewpoints)
+    jobs = db.session.execute(
+        db.select(TrafficJob).order_by(TrafficJob.id.desc()).limit(20)
+    ).scalars().all()
+    job_ids = [j.id for j in jobs]
+    obs_by_job: dict[int, list[TrafficObservation]] = {}
+    if job_ids:
+        for o in db.session.execute(
+            db.select(TrafficObservation).where(TrafficObservation.job_id.in_(job_ids))
+            .order_by(TrafficObservation.observed_at.asc())
+        ).scalars().all():
+            obs_by_job.setdefault(o.job_id, []).append(o)
+    upload_dir = current_app.config["UPLOAD_DIR"]
+    has_preview = {
+        j.id: os.path.isfile(os.path.join(upload_dir, f"job_{j.id}_preview.jpg"))
+        for j in jobs
+    }
+    return render_template(
+        "staff/traffic/index.html",
+        viewpoints=viewpoints,
+        jobs=jobs,
+        obs_by_job=obs_by_job,
+        has_preview=has_preview,
+    )
 
 
 @bp.route("/viewpoints", methods=["POST"])
@@ -58,22 +80,29 @@ def create_viewpoint():
     if err:
         return err
     data = request.get_json(silent=True) or {}
-    name = data.get("name", "").strip()
+    name = (data.get("name") or "").strip()
     lat = data.get("latitude")
     lon = data.get("longitude")
     segment_id = data.get("segment_id")
     roi = data.get("roi_polygon_json")
     line = data.get("count_line_json")
-    direction = data.get("direction_label", "").strip() or None
+    direction = (data.get("direction_label") or "").strip() or None
 
     if not name or not valid_coordinates(lat, lon):
         return jsonify({"error": "name and valid coordinates required"}), 400
+
+    resolved_seg_id = int(segment_id) if segment_id else None
+    if resolved_seg_id is None:
+        from ..services.segments import snap_to_segment
+        snap = snap_to_segment(float(lat), float(lon))
+        if snap is not None:
+            resolved_seg_id = snap.id
 
     vp = Viewpoint(
         name=name,
         latitude=float(lat),
         longitude=float(lon),
-        segment_id=int(segment_id) if segment_id else None,
+        segment_id=resolved_seg_id,
         roi_polygon_json=roi,
         count_line_json=line,
         direction_label=direction,
@@ -193,7 +222,7 @@ def upload_jobs(upload_id):
         return err
     jobs = db.session.execute(
         db.select(TrafficJob).where(TrafficJob.upload_id == upload_id)
-        .order_by(TrafficJob.created_at.desc())
+        .order_by(TrafficJob.id.desc())
     ).scalars().all()
     return jsonify([{
         "id": j.id, "status": j.status, "model_name": j.model_name,
@@ -252,24 +281,52 @@ def job_detail(job_id):
 @bp.route("/jobs/<int:job_id>/process", methods=["POST"])
 @login_required
 def process_job(job_id):
-    """Manually trigger processing of a queued job (runs inline)."""
+    """Manually trigger processing of a queued/failed job (runs inline with YOLO)."""
     err = _staff_required()
     if err:
         return err
+    job = db.session.get(TrafficJob, job_id)
     app = current_app._get_current_object()
     # Never fall back to the fake detector here: its fixed detections would be stored
     # as real traffic observations and change routes. Fail visibly instead.
     try:
         from ..traffic.detector import YoloDetector
         from ..traffic.worker import run_once
-        detector = YoloDetector(model_name="yolov8n")
+        model_name = (job.model_name if job else None) or "yolov8n"
+        conf = (job.conf_threshold if job else None) or 0.25
+        detector = YoloDetector(model_name=model_name, conf=conf)
     except Exception as exc:  # e.g. opencv/ultralytics not installed
         return jsonify({"error": f"Vehicle detector unavailable: {exc}"}), 503
     if not detector.available:
         return jsonify({"error": "Vehicle detector unavailable (install ultralytics and opencv): "
                                  f"{detector.init_error}"}), 503
-    n = run_once(app, detector)
-    return jsonify({"processed": n})
+    if job is None:
+        return jsonify({"error": "not found"}), 404
+    n = run_once(app, detector, job_id=job_id)
+    db.session.refresh(job)
+    return jsonify({
+        "processed": n,
+        "job_id": job.id,
+        "status": job.status,
+        "detector": detector.model_name,
+        "error": job.error,
+    })
+
+
+@bp.route("/jobs/<int:job_id>/preview")
+@login_required
+def job_preview(job_id):
+    """Serve the OpenCV-annotated sample frame for a processed traffic job (staff only)."""
+    err = _staff_required()
+    if err:
+        return err
+    from ..services.storage import safe_path
+    path = safe_path(current_app.config["UPLOAD_DIR"], f"job_{job_id}_preview.jpg")
+    if not os.path.isfile(path):
+        return jsonify({"error": "preview not available"}), 404
+    resp = send_file(path, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 def valid_coordinates(lat, lon) -> bool:
