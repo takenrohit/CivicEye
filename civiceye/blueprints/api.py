@@ -67,14 +67,11 @@ def segments():
     from sqlalchemy import select
     import json as _json
 
-    is_demo = current_user.is_demo if current_user.is_authenticated else False
-    segments = db.session.scalars(
-        select(RoadSegment).where(RoadSegment.is_demo == is_demo)
-    ).all()
-    if is_demo and not segments:
-        segments = db.session.scalars(
-            select(RoadSegment).where(RoadSegment.is_demo.is_(False))
-        ).all()
+    if request.args.get("data") in ("demo", "real"):
+        is_demo = request.args.get("data") == "demo"
+    else:
+        is_demo = current_user.is_demo if current_user.is_authenticated else False
+    only_observed = request.args.get("observed") == "1"  # congestion layer: only roads with video readings
 
     obs_rows = db.session.execute(
         select(TrafficObservation)
@@ -85,6 +82,18 @@ def segments():
     for o in obs_rows:
         latest_by_seg[o.segment_id] = o
 
+    if only_observed:
+        segments = (db.session.scalars(select(RoadSegment).where(RoadSegment.id.in_(list(latest_by_seg)))).all()
+                    if latest_by_seg else [])
+    else:
+        # Road segments come from build-graph and are shared by demo and pilot data.
+        segments = db.session.scalars(select(RoadSegment).where(RoadSegment.is_demo == is_demo)).all()
+        if is_demo and not segments:
+            segments = db.session.scalars(select(RoadSegment).where(RoadSegment.is_demo.is_(False))).all()
+
+    from ..services.routing.cost import RoutingContext
+    horizon_min = RoutingContext.freshness_horizon_min
+    now = _utcnow_naive()
     features = []
     for seg in segments:
         latest = latest_by_seg.get(seg.id)
@@ -96,9 +105,14 @@ def segments():
             "free_flow_kmph": seg.free_flow_kmph,
         }
         if latest:
+            age_min = (now - latest.observed_at).total_seconds() / 60
             props["level"] = latest.level
             props["observed_at"] = latest.observed_at.isoformat() + "Z"
             props["period"] = latest.period
+            props["age_minutes"] = round(age_min)
+            props["pcu_per_min"] = round(latest.pcu_per_min, 1)
+            props["stopped_ratio"] = round(latest.stopped_ratio, 2)
+            props["used_in_routing"] = 0 <= age_min < horizon_min
         else:
             props["level"] = None
             props["observed_at"] = None
