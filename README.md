@@ -55,7 +55,7 @@ source .venv/bin/activate
 pip install -r requirements-dev.txt
 
 # Optional (required for OpenCV + YOLO traffic video congestion pipeline):
-pip install opencv-python ultralytics
+pip install -r requirements-traffic.txt
 
 cp .env.example .env
 python -c "import secrets; print('CIVICEYE_SECRET_KEY=' + secrets.token_hex(32))" >> .env
@@ -76,7 +76,7 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python -m pip install -r requirements-dev.txt
 
 # Optional (required for OpenCV + YOLO traffic video congestion pipeline):
-.\.venv\Scripts\python -m pip install opencv-python ultralytics
+.\.venv\Scripts\python -m pip install -r requirements-traffic.txt
 
 Copy-Item .env.example .env
 # Generate and paste CIVICEYE_SECRET_KEY into .env:
@@ -110,7 +110,19 @@ Staff (`/staff/traffic/`) can register camera **Viewpoints** (auto-snapped to th
    - `medium`: `20.0 < pcu_per_min < 60.0`
    - `low`: `pcu_per_min <= 20.0`
    - Results are saved to `traffic_counts` and `traffic_observations` (`source="video"`), plus an OpenCV-annotated sample frame viewable via `/staff/traffic/jobs/<id>/preview`.
-5. **Routing & map integration:** `cost.py` applies congestion multipliers (`low=1.0`, `medium=1.6`, `high=2.6`) with freshness decay (full weight ≤ 60 min, fading to free-flow by 180 min).
+5. **Coverage (`civiceye/services/viewpoint_coverage.py`):** a reading is applied to every segment of the same named road within `TRAFFIC_COVERAGE_M` (default 150 m) of the camera, in both directions (OSM splits roads at every junction, so one short segment would hardly change routes). The camera must be within 40 m of a mapped road.
+6. **Timestamps:** readings are dated from the **recording time** entered at upload (IST) plus the window offset, not from processing time.
+7. **Routing & map integration:** `cost.py` multiplies travel time on covered roads (`low=1.0`, `medium=1.6`, `high=2.6`) with freshness decay (full weight ≤ 60 min after recording, fading to free-flow by 180 min; older readings are shown faded and ignored). The route planner draws a congestion layer (`/api/segments?observed=1`) and explains avoided congestion, e.g. *"high relative traffic density (camera 'Gate 1', recorded 12 min ago): travel time x2.6"*.
+
+Levels are **relative density for one fixed view**, not verified congestion, and are not comparable between cameras. Thresholds are project defaults, not validated; calibrate them with manual counts (`scripts/eval_counts.py`). No speed is estimated; no face or number-plate recognition.
+
+Uploads are checked with OpenCV: unreadable files, clips over 5 minutes or over 200 MB are rejected.
+
+Measured on this laptop (AMD Ryzen CPU, no GPU, yolov8n, 1280×720): a 20 s clip (100 sampled frames at stride 6) processed in about 6 s; a 20 s job through the web button took about 11 s including model loading. Longer clips scale roughly linearly; use the worker for anything over a minute.
+
+Install: `pip install -r requirements-traffic.txt` (PyTorch CPU, ~1 GB download). Ultralytics and YOLOv8 weights are **AGPL-3.0**.
+
+**Rehearsal without filming:** `python scripts/make_test_clip.py --mode jam --out instance/test_clip_jam.mp4` builds a SYNTHETIC clip (the Ultralytics sample bus photo on a grey background; `--mode flow` moves buses across a count line at `[[640,0],[640,720]]`). Upload it only while signed in as the **demo reviewer**, so its readings are labelled DEMO and appear only with Data = Demo data. For a real pilot, film a short clip from a fixed, safe position.
 
 Run the background worker from the CLI (or click **Run YOLO** per job in `/staff/traffic/`):
 
@@ -199,7 +211,7 @@ MANUAL_WORK.md       tasks the team must do outside the software
 - `RuntimeError: CIVICEYE_SECRET_KEY is not set`: create `.env` from `.env.example` and set the key.
 - `Python was not found`: use `py -3.11` (Windows launcher) or `python3` (macOS/Linux).
 - Route planner says `"road graph not loaded"`: run `flask --app wsgi build-graph`, then `flask --app wsgi sync-routing`, then restart `flask run`.
-- Traffic job fails or says `"Vehicle detector unavailable"`: install `opencv-python` and `ultralytics`, and ensure `yolov8n.pt` (or `weights/yolov8n.pt`) is accessible.
+- Traffic job fails or says `"Vehicle detector unavailable"`: run `pip install -r requirements-traffic.txt`; the first run downloads `yolov8n.pt` (keep it in `weights/`).
 - A confirmed pothole does not change the route: check the review page says **Affects routing**. If it says it is more than 25 m from a road, the pin is off the road.
 - Quick road report warns `"more than 25 m from any mapped road"`: click directly on a road line.
 - `ModuleNotFoundError: cv2` when running tests: the traffic-video tests need `opencv-python`; run the rest with `pytest --ignore=tests/test_traffic.py`.

@@ -205,6 +205,20 @@ def register(app):
                 db.session.delete(rr)  # ORM delete so its confirmations/links cascade
             ReopenRequest.query.filter_by(complaint_id=c.id).delete()
             db.session.delete(c)
+        # Demo traffic data: observations, viewpoints (cascades uploads, jobs, counts) and clip files.
+        from .models import TrafficObservation, TrafficUpload, Viewpoint
+        TrafficObservation.query.filter_by(is_demo=True).delete()
+        demo_vps = Viewpoint.query.filter_by(is_demo=True).all()
+        for vp in demo_vps:
+            for up in vp.uploads:
+                for name in [up.stored_name] + [f"job_{j.id}_preview.jpg" for j in up.jobs]:
+                    try:
+                        os.remove(safe_path(app.config["UPLOAD_DIR"], name))
+                    except OSError:
+                        pass
+            db.session.delete(vp)
+        for rr in RoadReport.query.filter_by(is_demo=True).all():
+            db.session.delete(rr)  # remaining demo quick reports
         db.session.flush()
         deleted = kept = 0
         for u in User.query.filter_by(is_demo=True).all():
@@ -220,6 +234,7 @@ def register(app):
                 ReopenRequest.query.filter((ReopenRequest.requested_by_id == u.id) |
                                            (ReopenRequest.decided_by_id == u.id)),
                 AuditEvent.query.filter_by(actor_id=u.id),
+                TrafficUpload.query.filter_by(uploaded_by_id=u.id),
             ))
             if referenced:
                 u.is_active_account = False
@@ -228,6 +243,7 @@ def register(app):
                 db.session.delete(u)
                 deleted += 1
         db.session.add(AuditEvent(action="cli.purge_demo", details={"complaints": len(demo_complaints),
+                                                                    "viewpoints": len(demo_vps),
                                                                     "users_deleted": deleted,
                                                                     "users_deactivated": kept}))
         db.session.commit()

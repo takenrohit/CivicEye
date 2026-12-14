@@ -182,8 +182,42 @@
       plan();
     }, function () { statusEl.textContent = "Location permission denied; click the map instead."; });
   });
-  dataEl.addEventListener("change", function () { loadReports(); plan(); });
+  // ---- Congestion layer (relative density from recorded video, per fixed camera) ----
+  const congestionLayer = L.layerGroup().addTo(map);
+  const congEl = document.getElementById("congestion-count");
+  // Style differs by colour AND line pattern/width so it does not rely on colour alone.
+  const CONG = {
+    high: { color: "#dc3545", weight: 8, opacity: 0.55 },
+    medium: { color: "#fd7e14", weight: 6, opacity: 0.55, dashArray: "10,6" },
+    low: { color: "#20c997", weight: 4, opacity: 0.5, dashArray: "2,6" }
+  };
+  function loadCongestion() {
+    fetch("/api/segments?observed=1&data=" + dataEl.value, { credentials: "same-origin" })
+      .then(function (r) { return r.json(); }).then(function (d) {
+        congestionLayer.clearLayers();
+        let used = 0;
+        (d.features || []).forEach(function (f) {
+          const p = f.properties;
+          if (!p.level || !f.geometry || !f.geometry.coordinates.length) return;
+          const style = Object.assign({}, CONG[p.level] || CONG.low);
+          if (!p.used_in_routing) { style.opacity = 0.2; }
+          else used += 1;
+          const coords = f.geometry.coordinates.map(function (c) { return [c[1], c[0]]; });
+          const age = p.age_minutes < 120 ? p.age_minutes + " min" : Math.round(p.age_minutes / 60) + " h";
+          L.polyline(coords, style).bindTooltip(
+            (p.name || "Road") + ": " + p.level + " relative traffic density (" + p.pcu_per_min +
+            " PCU/min, " + Math.round(p.stopped_ratio * 100) + "% stopped), recorded " + age + " ago. " +
+            (p.used_in_routing ? "Used in routing." : "Too old, not used in routing."), { sticky: true }
+          ).addTo(congestionLayer);
+        });
+        congEl.textContent = used;
+        congestionLayer.eachLayer(function (l) { l.bringToBack(); });
+      }).catch(function () { congEl.textContent = "?"; });
+  }
+
+  dataEl.addEventListener("change", function () { loadReports(); loadCongestion(); plan(); });
   map.on("moveend", loadReports);
   loadReports();
-  setInterval(function () { loadReports(); }, 30000);
+  loadCongestion();
+  setInterval(function () { loadReports(); loadCongestion(); }, 30000);
 })();

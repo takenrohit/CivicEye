@@ -1,0 +1,10 @@
+# Optional: traffic-video congestion pipeline (YOLO + OpenCV). CPU-only works.
+# Versions as installed and tested on Python 3.11.9 / Windows 11 (AMD Ryzen, no GPU).
+-r requirements.txt
+opencv-python==5.1.0.95
+ultralytics==8.4.237
+torch==2.15.0
+torchvision==0.29.2
+# Licence note: Ultralytics and its YOLOv8 weights are AGPL-3.0. Fine for this academic
+# project; serving it publicly or redistributing modified code brings AGPL obligations.
+# The yolov8n.pt weights (COCO-trained, ~6 MB) download on first use into weights/ (git-ignored).

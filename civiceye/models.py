@@ -483,7 +483,10 @@ PCU_WEIGHTS = {
 # Vehicle classes the detector reports (COCO mapping documented)
 VEHICLE_CLASSES = ("car", "motorcycle", "bus", "truck", "auto")
 
-# Congestion threshold defaults (calibrated per viewpoint class in Phase 3)
+VIEWPOINT_MAX_SNAP_M = 40  # a camera may stand back from the road, but not further than this
+
+# Relative-density thresholds for ONE fixed viewpoint (project defaults, not validated;
+# calibrate per viewpoint with manual counts). Labels mean relative density, not verified congestion.
 DEFAULT_CONGESTION_THRESHOLDS = {
     "low_max": 20.0,       # PCU/min <= 20 -> low
     "high_min": 60.0,      # PCU/min >= 60 -> high

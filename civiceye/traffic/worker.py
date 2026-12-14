@@ -16,9 +16,11 @@ load_dotenv()
 
 from civiceye import create_app  # noqa: E402
 from civiceye.extensions import db  # noqa: E402
+from datetime import timedelta  # noqa: E402
+
 from civiceye.models import (  # noqa: E402
-    TrafficJob, TrafficUpload, TrafficCount, TrafficObservation, Viewpoint,
-    utcnow,
+    DEFAULT_CONGESTION_THRESHOLDS, VIEWPOINT_MAX_SNAP_M, TrafficJob, TrafficUpload, TrafficCount,
+    TrafficObservation, Viewpoint, utcnow,
 )
 from civiceye.traffic.detector import YoloDetector, FakeDetector  # noqa: E402
 from civiceye.traffic.counting import CountingPipeline, CountingConfig, pcu_per_min  # noqa: E402
@@ -140,15 +142,21 @@ def run_once(app, detector, threshold_version: str = "v1", job_id: int | None = 
             if vp is not None and segment_id is None:
                 from civiceye.services.segments import snap_to_segment
                 snap = snap_to_segment(vp.latitude, vp.longitude)
-                if snap is not None:
+                if snap is not None and snap.distance_m <= VIEWPOINT_MAX_SNAP_M:
                     segment_id = snap.id
                     vp.segment_id = segment_id
 
-            thresholds = {
-                "low_max": 20.0,
-                "high_min": 60.0,
-                "stopped_high": 0.5,
-            }
+            # The reading represents the same named road near the camera, both directions.
+            from civiceye.services.viewpoint_coverage import covered_segments
+            covered = (covered_segments(vp.latitude, vp.longitude, segment_id,
+                                        app.config.get("TRAFFIC_COVERAGE_M", 150))
+                       if vp is not None and segment_id is not None else [])
+
+            thresholds = dict(DEFAULT_CONGESTION_THRESHOLDS)
+            # Observations are timestamped with when the video was RECORDED (plus the
+            # window offset), not when it was processed, so routing ages them correctly.
+            now = _utcnow_naive()
+            recorded = min(upload.recorded_at or now, now)
 
             for wr in window_results:
                 tc = TrafficCount(
@@ -162,12 +170,13 @@ def run_once(app, detector, threshold_version: str = "v1", job_id: int | None = 
                 db.session.add(tc)
                 db.session.flush()
 
-                if segment_id is not None:
-                    rate = pcu_per_min(wr.pcu, wr.window_len_s)
-                    obs_level = _classify(rate, wr.stopped_ratio, thresholds)
-                    obs = TrafficObservation(
-                        segment_id=segment_id,
-                        observed_at=_utcnow_naive(),
+                rate = pcu_per_min(wr.pcu, wr.window_len_s)
+                obs_level = _classify(rate, wr.stopped_ratio, thresholds)
+                observed_at = min(recorded + timedelta(seconds=wr.window_start_s + wr.window_len_s), now)
+                for sid in covered:
+                    db.session.add(TrafficObservation(
+                        segment_id=sid,
+                        observed_at=observed_at,
                         period=period,
                         pcu_per_min=rate,
                         stopped_ratio=wr.stopped_ratio,
@@ -177,8 +186,10 @@ def run_once(app, detector, threshold_version: str = "v1", job_id: int | None = 
                         job_id=job.id,
                         threshold_version=threshold_version,
                         is_demo=upload.is_demo,
-                    )
-                    db.session.add(obs)
+                    ))
+            if vp is not None and segment_id is None:
+                job.error = ("Counted, but the viewpoint is not within "
+                             f"{VIEWPOINT_MAX_SNAP_M} m of a mapped road, so routing is not affected.")
 
             job.status = "done"
             job.finished_at = _utcnow_naive()
@@ -222,6 +233,11 @@ def main() -> None:
         detector = FakeDetector(model_name="fake")
     else:
         detector = YoloDetector(model_name=args.model)
+        if not detector.available:
+            # Exit instead of marking every queued job as failed.
+            print(f"YOLO detector unavailable: {detector.init_error}\n"
+                  "Install with: pip install -r requirements-traffic.txt", file=sys.stderr)
+            sys.exit(2)
 
     if args.once:
         n = run_once(app, detector)

@@ -6,8 +6,15 @@
 <div class="row mb-4">
   <div class="col-12">
     <h2>Traffic Video Management</h2>
-    <p class="text-muted small">Recorded viewpoints and counting jobs. Videos are processed by the background worker
-       (Phase 3). Results feed congestion levels used by the routing engine.</p>
+    <p class="text-muted small">Pipeline: recorded clip from a fixed camera → YOLOv8n vehicle detection (OpenCV frames) →
+       tracking and counting → relative traffic density low / medium / high → route planner travel-time multiplier
+       (×1.0 / ×1.6 / ×2.6). Run a job with <strong>Run YOLO</strong>, or start the background worker
+       (<code>python civiceye\traffic\worker.py</code>).</p>
+    <div class="alert alert-secondary small py-2">Levels are <strong>relative density for this fixed view</strong>, not verified
+       congestion, and are not comparable between cameras. Thresholds (project defaults, not validated):
+       low ≤ {{ thresholds.low_max|int }} PCU/min, high ≥ {{ thresholds.high_min|int }} PCU/min or ≥ {{ (thresholds.stopped_high * 100)|int }}% of
+       tracked vehicles stopped. No speed is estimated. Occlusion, tracker resets and camera movement cause count errors;
+       compare with manual counts (<code>scripts/eval_counts.py</code>).</div>
   </div>
 </div>
 
@@ -57,8 +64,14 @@
             </select>
           </div>
           <div class="mb-3">
+            <label class="form-label" for="recorded_at">Recorded at (IST)</label>
+            <input type="datetime-local" class="form-control" id="recorded_at" name="recorded_at">
+            <div class="form-text small">When the clip was filmed. Routing uses a reading for 3 hours after recording, fading after 1 hour; older clips are shown but do not change routes.</div>
+          </div>
+          <div class="mb-3">
             <label class="form-label">Video file</label>
             <input type="file" class="form-control" name="video" accept=".mp4,.mov,.avi,.mkv" required>
+            <div class="form-text small">Fixed camera, up to {{ cfg.TRAFFIC_MAX_DURATION_S // 60 }} min and {{ cfg.TRAFFIC_MAX_VIDEO_MB }} MB. Avoid filming faces and number plates; no plate or face recognition is done.</div>
           </div>
           <button type="submit" class="btn btn-primary">Upload &amp; Queue Job</button>
         </form>
@@ -150,11 +163,12 @@
                   {% endfor %}
                   {% for o in obs_list %}
                     <div>
-                      Congestion:
+                      Relative density:
                       <span class="badge bg-{{ 'danger' if o.level=='high' else 'warning text-dark' if o.level=='medium' else 'success' }}">{{ o.level }}</span>
-                      ({{ '%.1f'|format(o.pcu_per_min) }} PCU/min · {{ o.source }})
+                      ({{ '%.1f'|format(o.pcu_per_min) }} PCU/min · recorded {{ o.observed_at|local }}{% if o.source != 'video' %} · <strong>{{ o.source }}: not used in routing</strong>{% endif %})
                     </div>
                   {% endfor %}
+                  {% if coverage.get(j.id) %}<div class="text-muted">Applied to {{ coverage[j.id] }} road segment(s) of this road within {{ cfg.TRAFFIC_COVERAGE_M }} m, both directions.</div>{% endif %}
                 {% else %}
                   <span class="text-muted">Not processed yet</span>
                 {% endif %}

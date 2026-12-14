@@ -112,7 +112,9 @@ class CountingPipeline:
                     per_class[cls] = per_class.get(cls, 0) + 1
                 total_pcu = sum(PCU_WEIGHTS.get(c, 1.0) * n for c, n in per_class.items())
                 stopped_tracks = 0
-                for pts in track_positions.values():
+                # Judge only tracks seen in >= 3 sampled frames (brief tracks are noise).
+                judged = {tid: pts for tid, pts in track_positions.items() if len(pts) >= 3}
+                for pts in judged.values():
                     if len(pts) >= 2:
                         step_dists = [
                             ((pts[i][0] - pts[i - 1][0]) ** 2 + (pts[i][1] - pts[i - 1][1]) ** 2) ** 0.5
@@ -120,7 +122,7 @@ class CountingPipeline:
                         ]
                         if sum(1 for d in step_dists if d < self.config.stopped_threshold_px) > len(step_dists) / 2:
                             stopped_tracks += 1
-                stopped_ratio = stopped_tracks / len(track_positions) if track_positions else 0.0
+                stopped_ratio = stopped_tracks / len(judged) if judged else 0.0
                 results.append(WindowResult(
                     window_start_s=window_start_s,
                     window_len_s=min(self.config.window_len_s, actual_len),

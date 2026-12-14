@@ -44,7 +44,9 @@
       <strong>Legend:</strong> solid green = recommended · thin blue = alternative · dashed grey = shortest distance (ignores reports) ·
       <span class="badge text-bg-dark">A</span> start · <span class="badge" style="background:#6f42c1">B</span> destination ·
       <span class="badge text-bg-danger">P</span> pothole · <span class="badge text-bg-primary">W</span> waterlogging ·
-      <span class="badge text-bg-dark">!</span> other report. A ring around a marker means reviewer-verified from a photo.
+      <span class="badge text-bg-dark">!</span> other report. A ring around a marker means reviewer-verified from a photo.<br>
+      <strong>Traffic density (recorded video):</strong> wide solid red = high · dashed orange = medium · dotted teal = low ·
+      faded = older than 3 h (not used). Hover a road for details.
     </div>
     <details class="small mt-2">
       <summary>Enter coordinates instead (keyboard)</summary>
@@ -60,7 +62,10 @@
     <div id="results" aria-live="polite"></div>
     <div class="card mt-2"><div class="card-body small">
       <h2 class="h6">Active reports in view <span id="report-count" class="badge text-bg-secondary">0</span></h2>
-      <p class="mb-0 text-muted">Reports come from reviewer-confirmed photo complaints and quick road reports. The map refreshes every 30 s.
+      <h2 class="h6 mt-2">Roads with recent traffic readings <span id="congestion-count" class="badge text-bg-secondary">0</span></h2>
+      <p class="mb-0 text-muted">Reports come from reviewer-confirmed photo complaints and quick road reports. Traffic density
+        comes from YOLO vehicle counts on recorded clips from fixed cameras: a relative level for that camera, not live
+        traffic. The map refreshes every 30 s.
         <a href="{{ url_for('reports.index') }}">Report a road problem</a>.</p>
     </div></div>
   </div>

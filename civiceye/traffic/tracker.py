@@ -39,7 +39,7 @@ class CentroidTracker:
             for cx, cy in detections:
                 self._tracks[self._next_id] = Track(id=self._next_id, cx=cx, cy=cy, first_cx=cx)
                 self._next_id += 1
-            return {t.id: (t.cx, t.cy) for t in self._tracks.values()}
+            return self._visible()
 
         # Compute distance matrix
         track_ids = list(self._tracks.keys())
@@ -47,7 +47,7 @@ class CentroidTracker:
             for tid in track_ids:
                 self._tracks[tid].missed += 1
             self._prune()
-            return {t.id: (t.cx, t.cy) for t in self._tracks.values()}
+            return self._visible()
 
         det_array = np.array(detections, dtype=float)
         trk_array = np.array([[t.cx, t.cy] for t in self._tracks.values()], dtype=float)
@@ -96,7 +96,13 @@ class CentroidTracker:
                 self._tracks[track_ids[ti]].missed += 1
 
         self._prune()
-        return {t.id: (t.cx, t.cy) for t in self._tracks.values()}
+        return self._visible()
+
+    def _visible(self) -> dict[int, tuple[float, float]]:
+        """Tracks seen in the current frame. Missed tracks are kept internally so a vehicle can be
+        re-associated after a brief occlusion, but are not reported: their stale position would
+        otherwise make vehicles that left the frame look stopped."""
+        return {t.id: (t.cx, t.cy) for t in self._tracks.values() if t.missed == 0}
 
     def _prune(self) -> None:
         dead = [tid for tid, t in self._tracks.items() if t.missed > self.max_missed]
@@ -105,6 +111,9 @@ class CentroidTracker:
 
     def active_tracks(self) -> dict[int, Track]:
         return dict(self._tracks)
+
+
+MIN_FRAMES_FOR_STOPPED = 3
 
 
 @dataclass
@@ -159,12 +168,14 @@ class LineCounter:
                 "last_side": None,
             })
             st["cls"] = cls
+            first_frame = st["total_frames"] == 0 and st["last_side"] is None
             st["total_frames"] += 1
 
-            # Stopped detection: displacement below threshold
+            # Stopped detection: displacement below threshold. A track's first frame has no
+            # previous position, so it is not evidence of being stopped.
             dx = cx - st["last_cx"]
             dy = cy - st["last_cy"]
-            if dx * dx + dy * dy < stopped_threshold_px * stopped_threshold_px:
+            if not first_frame and dx * dx + dy * dy < stopped_threshold_px * stopped_threshold_px:
                 st["stopped_frames"] += 1
             st["last_cx"] = cx
             st["last_cy"] = cy
@@ -184,10 +195,11 @@ class LineCounter:
         pcu = sum(self.pcu_weights.get(c, 1.0) * n for c, n in self.counts.items())
 
         # Stopped ratio: fraction of tracks that are mostly stopped
-        if self._state:
-            stopped = sum(1 for st in self._state.values()
-                          if st["total_frames"] > 0 and st["stopped_frames"] / st["total_frames"] > 0.5)
-            stopped_ratio = stopped / len(self._state)
+        # Only tracks seen in at least MIN_FRAMES_FOR_STOPPED frames are judged (brief tracks are noise).
+        judged = [st for st in self._state.values() if st["total_frames"] >= MIN_FRAMES_FOR_STOPPED]
+        if judged:
+            stopped = sum(1 for st in judged if st["stopped_frames"] / (st["total_frames"] - 1) > 0.5)
+            stopped_ratio = stopped / len(judged)
         else:
             stopped_ratio = 0.0
 

@@ -20,12 +20,12 @@ All weights are project design choices, not validated values.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from ...extensions import db
 from ...models import (FULL_BLOCK_CONFIRMATIONS, REPORT_PENALTY_SECONDS, SEVERITY_PENALTY_SECONDS,
                        SEVERITY_TYPE_MULTIPLIER, TRANSIENT_REPORT_TYPES, UNVERIFIED_WEIGHT, RoadReport,
-                       RoadSegment, TrafficObservation)
+                       RoadSegment, TrafficJob, TrafficObservation, TrafficUpload, Viewpoint)
 from ...services.report_lifecycle import apply_expiry_on_read
 
 CONGESTION_MULTIPLIER = {"low": 1.0, "medium": 1.6, "high": 2.6}
@@ -43,6 +43,7 @@ class RoutingContext:
     freshness_full_min: int = 60
     observations: dict[int, TrafficObservation] = field(default_factory=dict)  # segment_id -> latest
     reports: dict[int, list[RoadReport]] = field(default_factory=dict)  # segment_id -> active reports
+    camera_names: dict[int, str] = field(default_factory=dict)  # job_id -> viewpoint name
 
 
 @dataclass(frozen=True)
@@ -76,13 +77,23 @@ def build_routing_context(now: datetime | None = None, time_of_day: str = "peak"
     apply_expiry_on_read()
 
     observations: dict[int, TrafficObservation] = {}
+    horizon = now - timedelta(minutes=RoutingContext.freshness_horizon_min)
     obs_rows = db.session.scalars(
         db.select(TrafficObservation)
-        .where(TrafficObservation.source == "video", TrafficObservation.is_demo.is_(bool(is_demo)))
+        .where(TrafficObservation.source == "video", TrafficObservation.is_demo.is_(bool(is_demo)),
+               TrafficObservation.observed_at > horizon, TrafficObservation.observed_at <= now)
         .order_by(TrafficObservation.observed_at)
     ).all()
     for o in obs_rows:  # ordered ascending, so the last one per segment wins
         observations[o.segment_id] = o
+    camera_names: dict[int, str] = {}
+    job_ids = {o.job_id for o in observations.values() if o.job_id}
+    if job_ids:
+        rows = db.session.execute(
+            db.select(TrafficJob.id, Viewpoint.name).join(TrafficUpload, TrafficJob.upload_id == TrafficUpload.id)
+            .join(Viewpoint, TrafficUpload.viewpoint_id == Viewpoint.id).where(TrafficJob.id.in_(job_ids))
+        ).all()
+        camera_names = {jid: name for jid, name in rows}
 
     report_rows = db.session.scalars(
         db.select(RoadReport).where(RoadReport.status == "active", RoadReport.expires_at > now,
@@ -107,7 +118,12 @@ def build_routing_context(now: datetime | None = None, time_of_day: str = "peak"
                     if rid != r.segment_id:
                         reports.setdefault(rid, []).append(r)
 
-    return RoutingContext(now=now, time_of_day=time_of_day, observations=observations, reports=reports)
+    return RoutingContext(now=now, time_of_day=time_of_day, observations=observations, reports=reports,
+                          camera_names=camera_names)
+
+
+def _age_text(minutes: float) -> str:
+    return f"{round(minutes)} min" if minutes < 120 else f"{round(minutes / 60, 1)} h"
 
 
 def report_penalty(r: RoadReport, now: datetime) -> tuple[float, str]:
@@ -149,9 +165,12 @@ def edge_cost(seg, ctx: RoutingContext) -> EdgeCost | None:
         if obs is not None:
             w = _freshness_weight(obs.observed_at, ctx)
             cong_mult = 1.0 + (CONGESTION_MULTIPLIER.get(obs.level, 1.0) - 1.0) * w
-            if w > 0:
-                age_min = round((ctx.now - obs.observed_at).total_seconds() / 60)
-                reasons.append(f"{obs.level} relative traffic density observed {age_min} min ago (video count)")
+            if w > 0 and cong_mult > 1.0:
+                age = _age_text((ctx.now - obs.observed_at).total_seconds() / 60)
+                camera = ctx.camera_names.get(obs.job_id)
+                where = f"camera '{camera}'" if camera else "video count"
+                reasons.append(f"{obs.level} relative traffic density ({where}, recorded {age} ago): "
+                               f"travel time x{cong_mult:.1f}")
 
     best_penalty, best_reason, ids = 0.0, "", []
     if seg.segment_id is not None:

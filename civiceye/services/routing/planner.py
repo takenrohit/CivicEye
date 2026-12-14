@@ -151,7 +151,8 @@ def plan(origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float,
 
 
 def avoided_reasons(baseline: Route, recommended: Route, details_ctx: RoutingContext, graph: RoadGraph) -> list[str]:
-    """Reports on the shortest-distance route that the recommended route avoids."""
+    """Reports and congestion on the shortest-distance route that the recommended route avoids."""
+    rec_reasons = set(recommended.reasons)
     rec_ids = set(recommended.report_ids)
     out = []
     for u, v, key in baseline.edges:
@@ -160,10 +161,12 @@ def avoided_reasons(baseline: Route, recommended: Route, details_ctx: RoutingCon
             continue
         ec = edge_cost(e, details_ctx)
         if ec is None:
-            out.append("a road blocked by confirmed reports")
+            if "a road blocked by confirmed reports" not in out:
+                out.append("a road blocked by confirmed reports")
             continue
-        if ec.penalty_seconds > 0 and not set(ec.report_ids) & rec_ids:
-            for r in ec.reasons:
-                if "+" in r and r not in out:
-                    out.append(r)
+        if set(ec.report_ids) & rec_ids:
+            continue  # the recommended route still passes this report
+        for r in ec.reasons:
+            if r not in rec_reasons and r not in out:
+                out.append(r)
     return out

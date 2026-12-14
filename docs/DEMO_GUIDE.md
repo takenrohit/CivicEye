@@ -47,6 +47,23 @@ Rehearse with the automatic check: `.\.venv\Scripts\python scripts\navigate_smok
 Tip: if step 6 doesn't detour, the road has no alternative nearby. Use risk 5 and pick A/B so that a
 parallel street exists (rehearse once).
 
+## Optional: traffic video → congestion → route (2 minutes)
+
+Needs `pip install -r requirements-traffic.txt` and internet once to download the YOLO weights.
+
+1. Make a rehearsal clip: `.\.venv\Scripts\python scripts\make_test_clip.py --mode jam --out instance\test_clip_jam.mp4`
+   (synthetic, buses standing still). For a real pilot, use your own short clip from a fixed camera.
+2. Sign in as the **demo reviewer** (keeps the result in DEMO data) → **Traffic video** → **Add Viewpoint**:
+   name, and the latitude/longitude of a point on a road the demo route uses (within 40 m of the road).
+   Optional count line: `[[640,0],[640,720]]`.
+3. Upload the clip for that viewpoint (recorded now) → **Run YOLO**. The job shows the vehicle counts, the
+   level **high** ("relative density"), how many road segments it covers, and an annotated **Preview** frame.
+4. Route planner, Data = Demo data → plan a route along that road. The road is drawn with the congestion
+   layer, the recommended route avoids it, and the panel says
+   "high relative traffic density (camera '…', recorded N min ago): travel time x2.6".
+5. Say honestly: this is a recorded clip, the level is relative for that camera, and a reading stops
+   affecting routes 3 hours after recording.
+
 ## What to say honestly
 
 - **Pothole detection from photos/camera is not trained yet.** The app shows "AI unavailable" and a
